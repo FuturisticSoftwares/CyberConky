@@ -39,8 +39,9 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
     if os.environ.get("DISPLAY"):
         os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.5.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
+ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
 
 CLOCK_TEMPLATES = [
     "smartwatch-ring",      # WearOS / Watch Ultra concentric CPU/RAM/Sec glowing arcs + digital center
@@ -328,6 +329,27 @@ def collect_local_telemetry() -> dict:
     mesh_devs = [str(p) for p in Path("/dev").glob("ttyUSB*")] + [str(p) for p in Path("/dev").glob("ttyACM*")]
     mesh_status = f"LINKED ({', '.join(Path(m).name for m in mesh_devs[:2])})" if mesh_devs else "LISTENING (0 USB)"
 
+    # Live CYBER // ANONYMOUS MODE real-time state (reads /run/cyber-anonymous/state.json directly!)
+    anon_active = False
+    anon_mode = "STANDBY (DIRECT)"
+    anon_ipv4 = ""
+    anon_ipv6 = "DIRECT"
+    anon_country = ""
+    anon_persona = "DIRECT-HOST"
+    anon_rot = 0
+    try:
+        if ANON_STATE_PATH.exists():
+            ad = json.loads(ANON_STATE_PATH.read_text(encoding="utf-8"))
+            anon_active = bool(ad.get("active", False))
+            anon_mode = "ACTIVE [TOR EXIT]" if anon_active else "STANDBY (DIRECT)"
+            anon_ipv4 = str(ad.get("ipv4", "") or "")
+            anon_ipv6 = "SHIELDED (DROP)" if anon_active else str(ad.get("ipv6", "DIRECT"))[:18]
+            anon_country = str(ad.get("country", "") or "")
+            anon_persona = str(ad.get("persona", "DIRECT-HOST") or "DIRECT-HOST")
+            anon_rot = int(ad.get("rotations", 0) or 0)
+    except Exception:
+        pass
+
     kern = platform.release().split("+")[0]
 
     return {
@@ -355,6 +377,13 @@ def collect_local_telemetry() -> dict:
         "top_procs": top_proc_txt,
         "mesh": mesh_status,
         "world_up": "ONLINE :8765" if ":8765 " in ports else "STANDBY",
+        "anon_active": anon_active,
+        "anon_mode": anon_mode,
+        "anon_ipv4": anon_ipv4,
+        "anon_ipv6": anon_ipv6,
+        "anon_country": anon_country,
+        "anon_persona": anon_persona,
+        "anon_rot": anon_rot,
     }
 
 
@@ -606,58 +635,234 @@ def run_gui() -> int:
                 p.drawText(QRectF(108, 70, w - 114, 18), Qt.AlignmentFlag.AlignLeft, f"UTC {utc.strftime('%H:%M')} // DUAL")
 
     class FloatingWebRadioWindow(QWidget):
+        """Collapsible / Expandable Lower-Third International Web Radio Stream HUD (SpoofingBrowser Style!)"""
+        COLLAPSED_H = 104
+        EXPANDED_H = 446
+        HUD_W = 510
+
         def __init__(self, c1="#38ecff", c2="#6aff9c"):
             super().__init__()
+            from PyQt6.QtWebEngineCore import QWebEngineSettings
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.WindowStaysOnTopHint
                 | Qt.WindowType.Tool
             )
-            self.resize(310, 355)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._expanded = False
             self._drag_pos = None
+            self.resize(self.HUD_W, self.COLLAPSED_H)
             self.setStyleSheet(
-                f"QWidget {{ background:#050b16; color:#dff6ff; font-family:'JetBrains Mono',monospace; font-size:10px; }}"
-                f"QFrame#radFrame {{ border:1px solid {c1}; border-radius:5px; }}"
-                f"QPushButton {{ background:#091a2e; color:{c1}; border:1px solid #1a4b68; padding:2px 6px; font-size:9px; }}"
-                f"QPushButton:hover {{ border-color:{c2}; color:#ffffff; }}"
+                f"QWidget {{ background:transparent; color:#dff6ff; font-family:'JetBrains Mono',monospace; font-size:10px; }}"
+                f"QFrame#radFrame {{ background:rgba(3,10,22,240); border:1.5px solid {c1}; border-left:3px solid {c2}; border-radius:8px; }}"
+                f"QPushButton {{ background:#091a2e; color:{c1}; border:1px solid #1a4b68; border-radius:3px; padding:1px 6px; font-size:9px; font-weight:700; }}"
+                f"QPushButton:hover {{ border-color:{c2}; color:#ffffff; background:#102b47; }}"
             )
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0, 0, 0, 0)
             frame = QFrame()
             frame.setObjectName("radFrame")
             vl = QVBoxLayout(frame)
-            vl.setContentsMargins(6, 5, 6, 6)
+            vl.setContentsMargins(6, 4, 6, 5)
+            vl.setSpacing(3)
 
             hdr = QHBoxLayout()
-            lbl = QLabel("⋮⋮ ♪ WEBRADIO // DRAG")
-            lbl.setStyleSheet(f"color:{c2}; font-weight:700; font-size:9.5px;")
+            hdr.setSpacing(4)
+            lbl = QLabel("⋮⋮ 📻 LIVE INTERNATIONAL WEB RADIO STREAM // LOWER-THIRD HUD")
+            lbl.setCursor(Qt.CursorShape.OpenHandCursor)
+            lbl.setStyleSheet(f"color:{c1}; font-weight:700; font-size:8.5px; letter-spacing:0.6px; background:transparent;")
+            self.exp_btn = QPushButton("▴ STATIONS")
+            self.exp_btn.setFixedHeight(18)
+            self.exp_btn.clicked.connect(self.toggle_expand)
             btn_close = QPushButton("✕")
             btn_close.setFixedSize(20, 18)
             btn_close.clicked.connect(self.hide)
             hdr.addWidget(lbl, 1)
+            hdr.addWidget(self.exp_btn)
             hdr.addWidget(btn_close)
             vl.addLayout(hdr)
 
             self.web = QWebEngineView()
-            btns = "".join(
-                f"<button onclick=\"play('{u}','{n}')\" style='width:100%;margin:2px 0;padding:5px;text-align:left;"
-                f"background:#08182b;color:#38ecff;border:1px solid #184966;cursor:pointer;font-family:monospace;font-size:10px'>▶ {n}</button>"
-                for n, u in RADIO_STATIONS
-            )
-            html = f"""<!doctype html><html><body style="margin:0;padding:6px;background:#040a14;color:#dff6ff;font-family:monospace">
-            <div style="font-size:9.5px;color:#6aff9c;margin-bottom:4px">WebRadio Global FM &amp; Tuner</div>
-            {btns}
-            <div style="display:flex;gap:4px;margin-top:5px">
-              <input id="cu" placeholder="Custom stream URL..." style="flex:1;background:#02060d;color:#fff;border:1px solid #1b506e;padding:3px;font-size:9.5px">
-              <button onclick="play(document.getElementById('cu').value,'Custom Stream')" style="background:#072a25;color:#6aff9c;border:1px solid #2ef2a4;padding:3px 7px;cursor:pointer;font-size:9.5px">GO</button>
+            self.web.page().setBackgroundColor(QColor(3, 10, 22, 0))
+            ws = self.web.settings()
+            ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            ws.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+            ws.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            ws.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+
+            html = """<!doctype html><html><head><meta charset="utf-8"><style>
+            *{box-sizing:border-box;margin:0;padding:0}
+            body{background:transparent;color:#e0f2fe;font-family:'JetBrains Mono',Consolas,monospace;overflow:hidden;padding:2px}
+            .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:linear-gradient(95deg,rgba(2,12,26,.96),rgba(6,24,44,.94),rgba(2,12,26,.96));border:1px solid rgba(56,236,255,.45)}
+            .left{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+            .eq{display:inline-flex;align-items:flex-end;gap:2px;height:16px;width:18px;flex-shrink:0}
+            .eq i{display:block;width:3px;height:4px;background:#38ecff;border-radius:1px}
+            body.playing .eq i{background:#6aff9c;animation:eq .7s ease-in-out infinite alternate}
+            body.playing .eq i:nth-child(2){animation-delay:.18s}
+            body.playing .eq i:nth-child(3){animation-delay:.32s}
+            body.playing .eq i:nth-child(4){animation-delay:.11s}
+            @keyframes eq{0%{height:3px}50%{height:15px}100%{height:6px}}
+            .meta{min-width:0;flex:1}
+            .kicker{font-size:8px;color:#38ecff;letter-spacing:.08em;display:flex;align-items:center;gap:6px}
+            .pill{font-size:7.5px;padding:1px 5px;border-radius:3px;border:1px solid #facc15;color:#fde047;background:rgba(250,204,21,.15)}
+            body.playing .pill{border-color:#6aff9c;color:#6aff9c;background:rgba(46,242,164,.2)}
+            .now{font-size:11px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+            .sub{font-size:8.5px;color:#94b8d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+            .ctrls{display:flex;align-items:center;gap:4px;flex-shrink:0}
+            button{background:rgba(6,182,212,.16);border:1px solid rgba(56,236,255,.5);color:#e0f2fe;border-radius:4px;padding:3px 7px;font-family:inherit;font-size:9.5px;font-weight:700;cursor:pointer}
+            button:hover{background:rgba(56,236,255,.32);color:#fff}
+            button.ok{background:rgba(16,185,129,.25);border-color:#34d399;color:#a7f3d0}
+            button.danger{background:rgba(244,63,94,.2);border-color:#fb7185;color:#fda4af}
+            input[type=range]{width:56px;accent-color:#38ecff}
+            .drawer{margin-top:6px;background:rgba(2,9,20,.96);border:1px solid rgba(56,236,255,.38);border-radius:6px;padding:7px;display:flex;flex-direction:column;gap:6px}
+            .chips{display:flex;flex-wrap:wrap;gap:3px}
+            .chip{padding:2px 6px;font-size:8.5px;background:#071426;border:1px solid rgba(56,236,255,.32);color:#bae6fd}
+            .chip.active{background:rgba(46,242,164,.24);border-color:#6aff9c;color:#fff}
+            .frow{display:flex;gap:5px}
+            .frow input{flex:1;background:#020712;border:1px solid rgba(56,236,255,.42);color:#fff;padding:4px 7px;border-radius:4px;font-family:inherit;font-size:9.5px}
+            .list{height:230px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;padding-right:2px}
+            .row{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:5px 7px;background:rgba(12,24,42,.82);border:1px solid rgba(56,236,255,.22);border-radius:4px;cursor:pointer}
+            .row:hover,.row.active{background:rgba(46,242,164,.18);border-color:#6aff9c}
+            .rn{font-size:9.5px;font-weight:700;color:#e0f2fe;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+            .rs{font-size:8px;color:#94b8d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+            </style></head><body>
+            <div class="bar">
+              <div class="left">
+                <span class="eq"><i></i><i></i><i></i><i></i></span>
+                <div class="meta">
+                  <div class="kicker"><span>250 ISO COUNTRIES</span><span id="pill" class="pill">○ STANDBY</span></div>
+                  <div id="now" class="now">Wish 107.5 FM Manila</div>
+                  <div id="sub" class="sub">Philippines · MP3 128k · READY</div>
+                </div>
+              </div>
+              <div class="ctrls">
+                <button id="bprev" title="Prev">⏮</button>
+                <button id="bplay" class="ok">▶ PLAY</button>
+                <button id="bnext" title="Next">⏭</button>
+                <button id="bstop" class="danger" title="Stop">⏹</button>
+                <input id="vol" type="range" min="0" max="100" value="78" title="Volume">
+              </div>
             </div>
-            <div id="st" style="margin:6px 0 3px;font-size:9.5px;color:#8ad4eb">Select any global station</div>
-            <audio id="au" controls style="width:100%"></audio>
-            <script>function play(u,n){{if(!u)return;var a=document.getElementById('au');a.src=u;a.play();document.getElementById('st').textContent='ON AIR: '+n;}}</script>
-            </body></html>"""
+            <div class="drawer">
+              <div id="chips" class="chips"></div>
+              <div class="frow">
+                <input id="q" type="search" placeholder="Search global station, country or genre (PH, JP, News, Jazz, Cyber)...">
+                <button id="bfind" class="ok">SCAN</button>
+              </div>
+              <div id="list" class="list"></div>
+            </div>
+            <audio id="au" preload="none"></audio>
+            <script>
+            const MIRRORS=['https://de1.api.radio-browser.info','https://fi1.api.radio-browser.info','https://at1.api.radio-browser.info'];
+            const SEEDS=[
+              {name:'Wish 107.5 FM Manila',country:'Philippines',cc:'PH',codec:'MP3',br:128,url:'https://stream.wish1075.com/stream'},
+              {name:'96.3 Easy Rock Manila',country:'Philippines',cc:'PH',codec:'MP3',br:128,url:'https://easyrock.radioca.st/stream'},
+              {name:'Love Radio 90.7 Manila',country:'Philippines',cc:'PH',codec:'MP3',br:128,url:'https://loveradio.radioca.st/stream'},
+              {name:'J-Pop Sakura 17 Tokyo',country:'Japan',cc:'JP',codec:'MP3',br:128,url:'https://igor.torontocast.com:1710/;'},
+              {name:'Shonan Beach FM 78.9',country:'Japan',cc:'JP',codec:'AAC',br:128,url:'https://shonanbeachfm.out.airtime.pro/shonanbeachfm_a'},
+              {name:'SomaFM DEF CON Radio',country:'United States',cc:'US',codec:'MP3',br:128,url:'https://ice2.somafm.com/defcon-128-mp3'},
+              {name:'SomaFM Groove Salad',country:'United States',cc:'US',codec:'MP3',br:128,url:'https://ice2.somafm.com/groovesalad-128-mp3'},
+              {name:'SomaFM Vaporwaves',country:'United States',cc:'US',codec:'MP3',br:128,url:'https://ice2.somafm.com/vaporwaves-128-mp3'},
+              {name:'NPR Program Stream',country:'United States',cc:'US',codec:'MP3',br:128,url:'https://npr-ice.streamguys1.com/live.mp3'},
+              {name:'BBC World Service News',country:'United Kingdom',cc:'GB',codec:'MP3',br:96,url:'https://stream.live.vc.bbcmedia.co.uk/bbc_world_service'},
+              {name:'FIP Radio France',country:'France',cc:'FR',codec:'MP3',br:128,url:'https://icecast.radiofrance.fr/fip-midfi.mp3'},
+              {name:'Radio Swiss Jazz',country:'Switzerland',cc:'CH',codec:'MP3',br:128,url:'https://stream.srg-ssr.ch/m/rsj/mp3_128'},
+              {name:'Deutschlandfunk News',country:'Germany',cc:'DE',codec:'MP3',br:128,url:'https://st01.sslstream.dlf.de/dlf/01/128/mp3/stream.mp3'}
+            ];
+            const CCS=[['ALL','🌐 ALL'],['PH','PH'],['JP','JP'],['US','US'],['GB','UK'],['SG','SG'],['KR','KR'],['FR','FR'],['DE','DE'],['AU','AU'],['CA','CA'],['CH','CH'],['BR','BR']];
+            let stations=SEEDS.slice(),curIdx=0,cur=SEEDS[0],cc='ALL',playing=false,fails=0,status='READY · CLICK ▶ TO LISTEN';
+            const au=document.getElementById('au'); au.volume=0.78;
+            function sync(){
+              document.body.classList.toggle('playing',playing);
+              document.getElementById('pill').textContent=playing?'● ON AIR':'○ STANDBY';
+              document.getElementById('bplay').textContent=playing?'⏸ PAUSE':'▶ PLAY';
+              document.getElementById('now').textContent=cur?cur.name:'Select Station';
+              document.getElementById('sub').textContent=(cur?(cur.country+' ['+cur.cc+'] · '+cur.codec+' '+cur.br+'k · '):'')+status;
+            }
+            function renderList(){
+              const host=document.getElementById('list'); host.textContent='';
+              stations.forEach((st,i)=>{
+                const act=cur&&cur.url===st.url;
+                const d=document.createElement('div'); d.className='row'+(act?' active':'');
+                const l=document.createElement('div'); l.style.minWidth='0'; l.style.flex='1';
+                const n=document.createElement('div'); n.className='rn'; n.textContent='📻 '+st.name;
+                const s=document.createElement('div'); s.className='rs'; s.textContent=st.country+' ['+st.cc+'] · '+st.codec+' '+st.br+'k';
+                l.appendChild(n); l.appendChild(s);
+                const b=document.createElement('button'); b.className=act?'ok':''; b.textContent=(act&&playing)?'🔊 LIVE':'▶';
+                d.appendChild(l); d.appendChild(b);
+                d.onclick=()=>playSt(st,i);
+                host.appendChild(d);
+              });
+              sync();
+            }
+            function playSt(st,i){
+              if(!st||!st.url)return;
+              cur=st; if(typeof i==='number')curIdx=i;
+              status='TUNING LIVE STREAM...'; sync();
+              au.src=st.url;
+              au.play().then(()=>{playing=true;fails=0;status='ON AIR · LIVE STREAMING';renderList();}).catch(()=>{
+                playing=false; fails++; status='STREAM OFFLINE · AUTO-SWITCHING...'; sync();
+                if(fails<=3&&stations.length>1) setTimeout(()=>playSt(stations[(curIdx+1)%stations.length],(curIdx+1)%stations.length),500);
+              });
+            }
+            au.addEventListener('error',()=>{
+              if(!playing)return; playing=false; fails++;
+              if(fails<=3&&stations.length>1) playSt(stations[(curIdx+1)%stations.length],(curIdx+1)%stations.length);
+              else{status='STREAM UNAVAILABLE · PICK ANOTHER'; sync();}
+            });
+            async function loadDir(code,q){
+              cc=code||'ALL'; status='SCANNING RADIO-BROWSER MIRRORS...'; sync();
+              const path=(q&&q.length>=2)?('/json/stations/search?name='+encodeURIComponent(q)+'&hidebroken=true&order=clickcount&reverse=true&limit=30')
+                :(cc==='ALL'?'/json/stations/topclick/30?hidebroken=true':('/json/stations/bycountrycodeexact/'+encodeURIComponent(cc)+'?hidebroken=true&order=clickcount&reverse=true&limit=30'));
+              let raw=[];
+              for(const m of MIRRORS){try{const r=await fetch(m+path);if(r.ok){raw=await r.json();break;}}catch(e){}}
+              const live=(Array.isArray(raw)?raw:[]).filter(x=>x&&(x.url_resolved||x.url)&&/^https?:\/\//i.test(x.url_resolved||x.url)).map(x=>({
+                name:String(x.name||'Live FM').trim().slice(0,48),country:String(x.country||cc),cc:String(x.countrycode||cc||'GL').toUpperCase().slice(0,2),
+                codec:String(x.codec||'MP3').toUpperCase().slice(0,6),br:Number(x.bitrate||128)||128,url:String(x.url_resolved||x.url).trim()
+              }));
+              const seeds=cc==='ALL'?SEEDS:SEEDS.filter(s=>s.cc===cc);
+              stations=live.length?[...seeds,...live.filter(x=>!seeds.some(s=>s.url===x.url))].slice(0,38):(seeds.length?seeds:SEEDS);
+              status=stations.length+' LIVE STATIONS READY'; renderList();
+            }
+            const ch=document.getElementById('chips');
+            CCS.forEach(([c,l])=>{
+              const b=document.createElement('button'); b.className='chip'+(c==='ALL'?' active':''); b.textContent=l;
+              b.onclick=()=>{ch.querySelectorAll('.chip').forEach(x=>x.classList.remove('active')); b.classList.add('active'); loadDir(c,'');};
+              ch.appendChild(b);
+            });
+            document.getElementById('bplay').onclick=()=>{if(playing){au.pause();playing=false;status='PAUSED';renderList();}else playSt(cur||stations[0],curIdx);};
+            document.getElementById('bstop').onclick=()=>{au.pause();au.removeAttribute('src');playing=false;status='STOPPED';renderList();};
+            document.getElementById('bprev').onclick=()=>{const p=(curIdx-1+stations.length)%stations.length; playSt(stations[p],p);};
+            document.getElementById('bnext').onclick=()=>{const n=(curIdx+1)%stations.length; playSt(stations[n],n);};
+            document.getElementById('vol').oninput=(e)=>{au.volume=Number(e.target.value)/100;};
+            document.getElementById('bfind').onclick=()=>loadDir(cc,document.getElementById('q').value.trim());
+            document.getElementById('q').onkeydown=(e)=>{if(e.key==='Enter')loadDir(cc,e.target.value.trim());};
+            renderList(); loadDir('ALL','');
+            </script></body></html>"""
             self.web.setHtml(html)
             vl.addWidget(self.web, 1)
             outer.addWidget(frame)
+
+        def toggle_expand(self):
+            self._expanded = not self._expanded
+            new_h = self.EXPANDED_H if self._expanded else self.COLLAPSED_H
+            old_bottom = self.y() + self.height()
+            self.resize(self.HUD_W, new_h)
+            screen = QApplication.primaryScreen()
+            if screen:
+                g = screen.availableGeometry()
+                new_y = max(g.top() + 8, min(old_bottom - new_h, g.bottom() - new_h - 10))
+                self.move(self.x(), new_y)
+            self.exp_btn.setText("▾ COLLAPSE" if self._expanded else "▴ STATIONS")
+
+        def dock_lower_third(self):
+            screen = QApplication.primaryScreen()
+            if not screen:
+                return
+            g = screen.availableGeometry()
+            x = g.left() + 14
+            y = g.bottom() - self.height() - 12
+            self.move(x, y)
 
         def mousePressEvent(self, e):
             if e.button() == Qt.MouseButton.LeftButton:
@@ -739,6 +944,8 @@ def run_gui() -> int:
                 "dns": "...", "net_speed": "...", "vpn": "STANDBY", "firewall": "READY",
                 "ports": 0, "audio": "INIT...", "power": "AC POWER", "top_procs": "...",
                 "mesh": "LISTENING", "world_up": "STANDBY",
+                "anon_active": False, "anon_mode": "STANDBY (DIRECT)", "anon_ipv4": "",
+                "anon_ipv6": "DIRECT", "anon_country": "", "anon_persona": "DIRECT-HOST", "anon_rot": 0,
             }
             self.market_data = {
                 "pub_ip": "SYNCING...", "geo": "RESOLVING...", "isp": "...",
@@ -773,41 +980,53 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 2)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.3")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.5")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setStyleSheet("font-size: 8.5px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
 
+            self.anon_btn = QPushButton("🛡")
+            self.anon_btn.setFixedSize(20, 19)
+            self.anon_btn.setToolTip("Open Holographic CYBER // ANONYMOUS MODE Control Center")
+            self.anon_btn.clicked.connect(self._open_anonymous_gui)
+
+            self.rot_btn = QPushButton("↻")
+            self.rot_btn.setFixedSize(20, 19)
+            self.rot_btn.setToolTip("Instant Rotate Identity (New Tor Exit IPv4 + IPv6 Shield + Fingerprint)")
+            self.rot_btn.clicked.connect(self._quick_rotate_id)
+
             self.face_btn = QPushButton("⌚")
-            self.face_btn.setFixedSize(21, 19)
+            self.face_btn.setFixedSize(20, 19)
             self.face_btn.setToolTip("Switch SmartWatch / Analog / Digital Clock Face Template")
             self.face_btn.clicked.connect(self._cycle_clock)
 
             self.radio_btn = QPushButton("♪")
-            self.radio_btn.setFixedSize(21, 19)
-            self.radio_btn.setToolTip("Toggle Floating International WebRadio")
+            self.radio_btn.setFixedSize(20, 19)
+            self.radio_btn.setToolTip("Launch Standalone International WebRadio Stream HUD")
             self.radio_btn.clicked.connect(self._toggle_radio)
 
             self.audio_fix_btn = QPushButton("🔊")
-            self.audio_fix_btn.setFixedSize(21, 19)
+            self.audio_fix_btn.setFixedSize(20, 19)
             self.audio_fix_btn.setToolTip("Auto-Detect & Start PipeWire Audio Service (85%)")
             self.audio_fix_btn.clicked.connect(self._trigger_audio_fix)
 
             self.pin_btn = QPushButton("⇥")
-            self.pin_btn.setFixedSize(21, 19)
+            self.pin_btn.setFixedSize(20, 19)
             self.pin_btn.setToolTip("Snap & Lock Flush to Right Screen Edge")
             self.pin_btn.clicked.connect(self._snap_right_edge)
 
             self.cfg_btn = QPushButton("⚙")
-            self.cfg_btn.setFixedSize(21, 19)
+            self.cfg_btn.setFixedSize(20, 19)
             self.cfg_btn.setToolTip("Configure CyberConky Transparency, Clock Templates & Themes")
             self.cfg_btn.clicked.connect(self._open_config)
 
             self.toggle_btn = QPushButton("▶")
-            self.toggle_btn.setFixedSize(21, 19)
+            self.toggle_btn.setFixedSize(20, 19)
             self.toggle_btn.setToolTip("Collapse / Expand CyberConky Right-Edge HUD")
             self.toggle_btn.clicked.connect(self._toggle_collapse)
 
+            top_bar.addWidget(self.anon_btn)
+            top_bar.addWidget(self.rot_btn)
             top_bar.addWidget(self.face_btn)
             top_bar.addWidget(self.radio_btn)
             top_bar.addWidget(self.audio_fix_btn)
@@ -883,10 +1102,10 @@ def run_gui() -> int:
 
         def _panel_dims(self):
             g = self._screen_avail()
-            max_h = (g.height() - 24) if g else 740
+            max_h = (g.height() - 20) if g else 780
             if self.cfg.get("collapsed"):
-                return 158, 30
-            return 312, min(730, max(580, max_h))
+                return 202, 30
+            return 326, min(790, max(620, max_h))
 
         def _apply_position(self):
             g = self._screen_avail()
@@ -992,7 +1211,7 @@ def run_gui() -> int:
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.3")
+            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.5")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -1000,6 +1219,19 @@ def run_gui() -> int:
 
         def _toggle_collapse(self):
             self._set_collapsed(not self.cfg.get("collapsed", False))
+
+        def _open_anonymous_gui(self):
+            gui = Path("/usr/local/bin/cyber-anonymous-gui")
+            if gui.exists():
+                subprocess.Popen([str(gui)], start_new_session=True)
+
+        def _quick_rotate_id(self):
+            def _run():
+                cli = Path("/usr/local/bin/cyber-anonymous")
+                if cli.exists():
+                    subprocess.run(["sudo", "-n", str(cli), "changeid"], timeout=65, check=False)
+                self.wsig.local_ready.emit(collect_local_telemetry())
+            threading.Thread(target=_run, daemon=True).start()
 
         def _cycle_clock(self):
             cur = self.cfg.get("clock_mode", "smartwatch-ring")
@@ -1009,18 +1241,19 @@ def run_gui() -> int:
             self._apply_style()
 
         def _toggle_radio(self):
+            standalone = Path("/usr/local/bin/cyberdeck-webradio")
+            if standalone.exists():
+                subprocess.Popen([str(standalone), "--lower-third"], start_new_session=True)
+                return
             if self.radio_win is None:
                 c1, c2 = ACCENTS.get(self.cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
                 self.radio_win = FloatingWebRadioWindow(c1, c2)
             if self.radio_win.isVisible():
                 self.radio_win.hide()
             else:
-                g = self._screen_avail()
-                if g:
-                    rx = max(g.left() + 20, self.x() - 320)
-                    ry = max(g.top() + 20, self.y())
-                    self.radio_win.move(rx, ry)
+                self.radio_win.dock_lower_third()
                 self.radio_win.show()
+                self.radio_win.raise_()
 
         def _open_config(self):
             def on_apply(new_vals):
@@ -1071,22 +1304,30 @@ def run_gui() -> int:
             g = self._screen_avail()
             res_txt = f"{g.width()}x{g.height()}" if g else "1920x1080"
 
+            # Prefer live CYBER // ANONYMOUS MODE IP & Geo the instant identity changes!
+            live_ip = t.get("anon_ipv4") or m["pub_ip"]
+            live_geo = (t.get("anon_country") if t.get("anon_active") and t.get("anon_country") else m["geo"])
+            anon_dot = "●" if t.get("anon_active") else "○"
+
             lines = [
+                f"◈ CYBER // ANONYMOUS MODE",
+                f"STATE : {anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}",
+                f"EXIT  : {live_ip} | {t.get('anon_ipv6', 'DIRECT')}",
+                f"ID/FP : {t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})",
+                "",
                 f"◈ HARDWARE // {t['host']} ({t['uptime']})",
                 f"CPU   : {t['cpu_model']}",
                 f"GPU   : {t['gpu_model']}",
                 f"LOAD  : {t['load_txt']} | {res_txt}",
-                f"RAM   : {t['mem_txt']}",
-                f"ZRAM  : {t['swap_txt']}",
+                f"RAM   : {t['mem_txt']} | ZRAM:{t['swap_txt']}",
                 f"DISK  : {t['disk_txt']} | {t['power']}",
                 f"AUDIO : {t['audio']}",
                 "",
                 f"◈ LIVE NETWORK & SECURITY",
-                f"NIC   : {t['iface']} -> {t['priv_ip']}",
-                f"SPEED : {t['net_speed']}",
+                f"NIC   : {t['iface']} -> {t['priv_ip']} ({t['net_speed']})",
                 f"GW/DNS: {t['gw_ip']} / {t['dns']}",
-                f"PUB IP: {m['pub_ip']} ({m['isp']})",
-                f"GEO   : {m['geo']}",
+                f"PUB IP: {live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})",
+                f"GEO   : {live_geo}",
                 f"VPN   : {t['vpn']} | {t['firewall']} ({t['ports']}p)",
                 f"MESH  : {t['mesh']} | W3D:{t['world_up']}",
                 "",
@@ -1101,12 +1342,20 @@ def run_gui() -> int:
             self.info_lbl.setText("\n".join(lines))
 
     app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("cyberconky")
+    if "--radio-only" in sys.argv:
+        cfg = load_cfg()
+        c1, c2 = ACCENTS.get(cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
+        rwin = FloatingWebRadioWindow(c1, c2)
+        rwin.dock_lower_third()
+        rwin.show()
+        return app.exec()
+    app.setQuitOnLastWindowClosed(False)
     dock = CyberConkyDock()
     dock.show()
     QTimer.singleShot(350, dock._apply_position)
     QTimer.singleShot(1500, dock._apply_position)
+    QTimer.singleShot(4500, dock._apply_position)
     return app.exec()
 
 
