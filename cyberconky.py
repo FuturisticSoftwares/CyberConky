@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
     elif os.environ.get("WAYLAND_DISPLAY"):
         os.environ["QT_QPA_PLATFORM"] = "wayland"
 
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.5.3"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
 
@@ -968,11 +968,10 @@ def run_gui() -> int:
             self.setWindowTitle("CyberConky")
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-            # Use FramelessWindowHint | Window (NOT Tool, which KWin 6 Wayland auto-hides on focus loss!)
+            # Frameless normal Window (positioned dynamically on Right Edge — NEVER hidden behind Plasma 6 desktop!)
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.Window
-                | Qt.WindowType.WindowStaysOnBottomHint
             )
 
             outer = QVBoxLayout(self)
@@ -1365,9 +1364,11 @@ def run_gui() -> int:
     app.setQuitOnLastWindowClosed(False)
     dock = CyberConkyDock()
     dock.show()
+    dock.raise_()
     QTimer.singleShot(350, dock._apply_position)
     QTimer.singleShot(1500, dock._apply_position)
     QTimer.singleShot(4500, dock._apply_position)
+    QTimer.singleShot(9000, dock._apply_position)
     return app.exec()
 
 
