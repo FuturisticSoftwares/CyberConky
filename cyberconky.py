@@ -36,10 +36,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
-    if os.environ.get("DISPLAY"):
-        os.environ["QT_QPA_PLATFORM"] = "xcb"
+    # Prefer XCB when an active X11/XWayland socket exists (supports exact pixel self.move),
+    # otherwise seamlessly run native Wayland (positioned via KWin rule).
+    disp = os.environ.get("DISPLAY", "")
+    if disp and disp.startswith(":"):
+        sock_num = disp[1:].split(".")[0]
+        if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
+            os.environ["QT_QPA_PLATFORM"] = "xcb"
+    elif os.environ.get("WAYLAND_DISPLAY"):
+        os.environ["QT_QPA_PLATFORM"] = "wayland"
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.2"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
 
@@ -377,6 +384,7 @@ def collect_local_telemetry() -> dict:
         "top_procs": top_proc_txt,
         "mesh": mesh_status,
         "world_up": "ONLINE :8765" if ":8765 " in ports else "STANDBY",
+        "ollama_up": "LOCAL :11434" if ":11434 " in ports else "READY",
         "anon_active": anon_active,
         "anon_mode": anon_mode,
         "anon_ipv4": anon_ipv4,
@@ -439,7 +447,6 @@ def fetch_network_and_markets() -> dict:
 def run_gui() -> int:
     from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
     from PyQt6.QtGui import QColor, QFont, QPainter, QPen
-    from PyQt6.QtWebEngineWidgets import QWebEngineView
     from PyQt6.QtWidgets import (
         QApplication,
         QComboBox,
@@ -643,6 +650,7 @@ def run_gui() -> int:
         def __init__(self, c1="#38ecff", c2="#6aff9c"):
             super().__init__()
             from PyQt6.QtWebEngineCore import QWebEngineSettings
+            from PyQt6.QtWebEngineWidgets import QWebEngineView
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.WindowStaysOnTopHint
@@ -959,10 +967,12 @@ def run_gui() -> int:
             self.setObjectName("cyberconky")
             self.setWindowTitle("CyberConky")
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            # Use FramelessWindowHint | Window (NOT Tool, which KWin 6 Wayland auto-hides on focus loss!)
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.Window
                 | Qt.WindowType.WindowStaysOnBottomHint
-                | Qt.WindowType.Tool
             )
 
             outer = QVBoxLayout(self)
@@ -1265,7 +1275,7 @@ def run_gui() -> int:
         def _trigger_audio_fix(self):
             def _run():
                 if Path("/usr/local/bin/cyberdeck-audio-init").exists():
-                    subprocess.run(["/usr/local/bin/cyberdeck-audio-init"], timeout=10, check=False)
+                    subprocess.run(["/usr/local/bin/cyberdeck-audio-init", "--chime"], timeout=12, check=False)
                 self.wsig.local_ready.emit(collect_local_telemetry())
             threading.Thread(target=_run, daemon=True).start()
 
@@ -1330,6 +1340,7 @@ def run_gui() -> int:
                 f"GEO   : {live_geo}",
                 f"VPN   : {t['vpn']} | {t['firewall']} ({t['ports']}p)",
                 f"MESH  : {t['mesh']} | W3D:{t['world_up']}",
+                f"OLLAMA: {t.get('ollama_up', 'READY')} (100% LOCAL AI)",
                 "",
                 f"◈ TOP PROCESSES (CPU / MEM)",
                 f"{t['top_procs']}",
@@ -1343,6 +1354,7 @@ def run_gui() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
+    app.setDesktopFileName("cyberconky")
     if "--radio-only" in sys.argv:
         cfg = load_cfg()
         c1, c2 = ACCENTS.get(cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
