@@ -176,12 +176,24 @@ def _get_static_hw():
 
     if _STATIC_HW["gpu_model"] is None:
         gpu = "Standard VGA"
-        pci = cmd_out(["lspci"])
-        for line in pci.splitlines():
-            if any(k in line for k in ("VGA compatible", "3D controller", "Display controller")):
-                name = line.split(": ", 1)[-1].strip()
-                gpu = name.replace("VMware ", "").replace("Corporation ", "")[:28]
-                break
+        for gp in (Path("/run/cyberdeck-gpu/state.json"), Path.home() / ".cache" / "cyberdeck-gpu.json"):
+            try:
+                if gp.exists():
+                    gd = json.loads(gp.read_text(encoding="utf-8"))
+                    p_name = str(gd.get("primary_name") or "").replace("VMware ", "").replace("Corporation ", "")
+                    p_drv = str(gd.get("primary_driver") or "")
+                    if p_name:
+                        gpu = f"{p_name[:20]} [{p_drv[:8]}]" if p_drv else p_name[:28]
+                        break
+            except Exception:
+                pass
+        if gpu == "Standard VGA":
+            pci = cmd_out(["lspci"])
+            for line in pci.splitlines():
+                if any(k in line for k in ("VGA compatible", "3D controller", "Display controller")):
+                    name = line.split(": ", 1)[-1].strip()
+                    gpu = name.replace("VMware ", "").replace("Corporation ", "")[:28]
+                    break
         _STATIC_HW["gpu_model"] = gpu
     return _STATIC_HW["cpu_model"], _STATIC_HW["gpu_model"]
 
