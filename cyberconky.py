@@ -36,21 +36,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
-    # Prefer XCB when an active X11/XWayland socket exists (supports exact pixel self.move),
-    # otherwise seamlessly run native Wayland (positioned via KWin rule).
-    disp = os.environ.get("DISPLAY", "")
-    if disp and disp.startswith(":"):
-        sock_num = disp[1:].split(".")[0]
-        if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
-            os.environ["QT_QPA_PLATFORM"] = "xcb"
-    elif os.environ.get("WAYLAND_DISPLAY"):
-        os.environ["QT_QPA_PLATFORM"] = "wayland"
+    # Respect active Wayland or X11 KDE Plasma 6 session natively;
+    # only fall back to xcb if WAYLAND_DISPLAY is absent and an X11 socket is live.
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        disp = os.environ.get("DISPLAY", "")
+        if disp and disp.startswith(":"):
+            sock_num = disp[1:].split(".")[0]
+            if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
+                os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.7.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
-LOG_PATH = Path("/tmp/cyberconky.log")
+LOG_PATH = Path.home() / ".cache" / "cyberconky.log"
+PID_PATH = Path.home() / ".cache" / "cyberconky.pid"
 
 THEME_TO_ACCENT = {
     "cryo-cyan": "cryo-cyan",
@@ -1059,7 +1059,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 2)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.6")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.7")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setStyleSheet("font-size: 8.5px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
@@ -1203,13 +1203,13 @@ def run_gui() -> int:
 
         def _panel_dims(self):
             g = self._screen_avail()
-            max_h = (g.height() - 20) if g else 780
+            max_h = (g.height() - 16) if g else 740
             if self.cfg.get("collapsed"):
                 return 202, 30
-            return 326, min(790, max(620, max_h))
+            return 326, min(790, max(520, max_h))
 
         def _sync_kwin_rule(self, x: int, y: int):
-            """Sanitize ~/.config/kwinrulesrc on BOTH X11 & Wayland so legacy below=true / off-screen X=1588 never hides CyberConky."""
+            """Keep ~/.config/kwinrulesrc clean (NO below=true / NO off-screen clamp; avoid live KWin reconfigure races)."""
             if not sys.platform.startswith("linux"):
                 return
             try:
@@ -1242,9 +1242,6 @@ def run_gui() -> int:
                 if existing != content:
                     kwin_rules.write_text(content, encoding="utf-8")
                     self._last_kwin_content = content
-                    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
-                    if qdbus:
-                        subprocess.Popen([qdbus, "org.kde.KWin", "/KWin", "reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 pass
 
@@ -1359,7 +1356,7 @@ def run_gui() -> int:
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.6")
+            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.7")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -1501,6 +1498,11 @@ def run_gui() -> int:
         rwin.show()
         return app.exec()
     app.setQuitOnLastWindowClosed(False)
+    try:
+        PID_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
     force_show = ("--show" in sys.argv) or ("--autostart" not in sys.argv)
     dock = CyberConkyDock(force_show=force_show)
     dock.showNormal()
@@ -1508,6 +1510,7 @@ def run_gui() -> int:
     if force_show:
         dock.activateWindow()
     try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         g = dock._screen_avail()
         g_str = f"{g.width()}x{g.height()}" if g else "unknown"
         with open(LOG_PATH, "a", encoding="utf-8") as lf:
@@ -1531,6 +1534,7 @@ if __name__ == "__main__":
     except Exception:
         import traceback
         try:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(LOG_PATH, "a", encoding="utf-8") as lf:
                 lf.write(f"\n[{datetime.now().isoformat()}] CyberConky crash:\n")
                 lf.write(traceback.format_exc())
