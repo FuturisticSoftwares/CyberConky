@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
     elif os.environ.get("WAYLAND_DISPLAY"):
         os.environ["QT_QPA_PLATFORM"] = "wayland"
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.2"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -487,7 +487,6 @@ def run_gui() -> int:
         QDialog,
         QFormLayout,
         QFrame,
-        QGraphicsDropShadowEffect,
         QHBoxLayout,
         QLabel,
         QProgressBar,
@@ -972,12 +971,48 @@ def run_gui() -> int:
         local_ready = pyqtSignal(dict)
         market_ready = pyqtSignal(dict)
 
-    class CyberConkyDock(QWidget):
+    class HudPanelFrame(QFrame):
+        """Explicit QPainter glass HUD panel so translucent rendering NEVER blanks on VirtualBox VMSVGA."""
         def __init__(self):
             super().__init__()
+            self._c1 = QColor("#38ecff")
+            self._c2 = QColor("#6aff9c")
+            self._bg_alpha = 132
+
+        def set_hud_palette(self, c1_hex: str, c2_hex: str, bg_alpha: int):
+            self._c1 = QColor(c1_hex)
+            self._c2 = QColor(c2_hex)
+            self._bg_alpha = max(60, min(245, int(bg_alpha)))
+            self.update()
+
+        def paintEvent(self, evt):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            r = QRectF(1.0, 1.0, max(2.0, self.width() - 2.0), max(2.0, self.height() - 2.0))
+            p.setBrush(QColor(4, 10, 20, self._bg_alpha))
+            p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), 190), 1.5))
+            p.drawRoundedRect(r, 6.0, 6.0)
+            # Crisp left neon accent bar
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._c2)
+            p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
+            p.end()
+            super().paintEvent(evt)
+
+    class CyberConkyDock(QWidget):
+        def __init__(self, force_show: bool = False):
+            super().__init__()
             self.cfg = load_cfg()
+            if force_show:
+                # Clicking CyberConky manually ALWAYS restores an expanded, visible right-edge HUD
+                self.cfg["collapsed"] = False
+                self.cfg["pinned_right"] = True
+                self.cfg["custom_x"] = None
+                self.cfg["custom_y"] = None
+                save_cfg(self.cfg)
             self._drag_pos = None
             self._last_screen_geom = None
+            self._last_kwin_content = None
             self.local_data = {
                 "host": socket.gethostname(), "kernel": platform.release().split("+")[0],
                 "uptime": "...", "cpu_model": "...", "gpu_model": "...", "load_txt": "...",
@@ -1001,7 +1036,8 @@ def run_gui() -> int:
             self.setObjectName("cyberconky")
             self.setWindowTitle("CyberConky")
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            if not force_show:
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
             # Frameless normal Window (positioned dynamically on Right Edge — NEVER hidden behind Plasma 6 desktop!)
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
@@ -1012,7 +1048,7 @@ def run_gui() -> int:
             outer.setContentsMargins(0, 0, 0, 0)
             outer.setSpacing(0)
 
-            self.panel = QFrame()
+            self.panel = HudPanelFrame()
             self.panel.setObjectName("hudPanel")
             pv = QVBoxLayout(self.panel)
             pv.setContentsMargins(8, 5, 8, 7)
@@ -1172,15 +1208,15 @@ def run_gui() -> int:
                 return 202, 30
             return 326, min(790, max(620, max_h))
 
-        def _sync_wayland_right_rule(self, x: int, y: int):
-            """On native Wayland (where client move() is ignored), write exact right-edge KWin rule dynamically."""
+        def _sync_kwin_rule(self, x: int, y: int):
+            """Sanitize ~/.config/kwinrulesrc on BOTH X11 & Wayland so legacy below=true / off-screen X=1588 never hides CyberConky."""
             if not sys.platform.startswith("linux"):
                 return
-            if os.environ.get("QT_QPA_PLATFORM") == "xcb":
-                return
             try:
+                is_xcb = (os.environ.get("QT_QPA_PLATFORM") == "xcb") or (QApplication.platformName() == "xcb")
                 kwin_rules = Path.home() / ".config" / "kwinrulesrc"
                 kwin_rules.parent.mkdir(parents=True, exist_ok=True)
+                pos_lines = "" if is_xcb else f"position={x},{y}\npositionrule=3\n"
                 content = (
                     "[1]\n"
                     "Description=CyberConky Right-Edge Transparent HUD\n"
@@ -1188,8 +1224,7 @@ def run_gui() -> int:
                     "desktopsrule=2\n"
                     "noborder=true\n"
                     "noborderrule=2\n"
-                    f"position={x},{y}\n"
-                    "positionrule=3\n"
+                    f"{pos_lines}"
                     "skippager=true\n"
                     "skippagerrule=2\n"
                     "skipswitcher=true\n"
@@ -1203,10 +1238,13 @@ def run_gui() -> int:
                     "count=1\n"
                     "rules=1\n"
                 )
-                kwin_rules.write_text(content, encoding="utf-8")
-                qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
-                if qdbus:
-                    subprocess.Popen([qdbus, "org.kde.KWin", "/KWin", "reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                existing = kwin_rules.read_text(encoding="utf-8", errors="ignore") if kwin_rules.exists() else ""
+                if existing != content:
+                    kwin_rules.write_text(content, encoding="utf-8")
+                    self._last_kwin_content = content
+                    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+                    if qdbus:
+                        subprocess.Popen([qdbus, "org.kde.KWin", "/KWin", "reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 pass
 
@@ -1220,10 +1258,11 @@ def run_gui() -> int:
             if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
                 x = max(g.left() + 4, g.right() - w - 8)
                 y = g.top() + 8
-                self._sync_wayland_right_rule(x, y)
+                self._sync_kwin_rule(x, y)
             else:
                 x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.right() - w - 4))
                 y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.bottom() - h - 4))
+                self._sync_kwin_rule(x, y)
             self.move(x, y)
 
         def _snap_right_edge(self):
@@ -1284,16 +1323,16 @@ def run_gui() -> int:
             bg_mode = self.cfg.get("bg_mode", "transparent")
             alpha = int((int(self.cfg.get("opacity", 32)) / 100.0) * 255)
             if bg_mode == "solid":
-                bg_css = f"background: rgba(4, 9, 20, 238); border: 1.5px solid {c1}; border-left: 3px solid {c2}; border-radius: 6px;"
+                bg_alpha = 238
+                bg_css = f"background: transparent; border: none;"
             elif bg_mode == "glass":
-                bg_css = f"background: rgba(5, 11, 22, {max(65, alpha)}); border: 1.5px solid {c1}; border-left: 3px solid {c2}; border-radius: 6px;"
+                bg_alpha = max(85, alpha)
+                bg_css = f"background: transparent; border: none;"
             else:
-                # Default TRANSPARENT mode: theme-matched border & corner accent + legible subtle dark glass tint!
-                bg_css = (
-                    f"background: rgba(4, 10, 20, 112); "
-                    f"border: 1.5px solid rgba({qc1.red()}, {qc1.green()}, {qc1.blue()}, 175); "
-                    f"border-left: 3px solid {c2}; border-radius: 6px;"
-                )
+                # Default TRANSPARENT mode: QPainter draws crisp translucent dark-glass + neon border!
+                bg_alpha = max(116, min(168, alpha + 45))
+                bg_css = f"background: transparent; border: none;"
+            self.panel.set_hud_palette(c1, c2, bg_alpha)
 
             cc1, cc2 = ACCENTS.get(self.cfg.get("clock_theme") or self.cfg.get("accent", "cryo-cyan"), (c1, c2))
             cm = self.cfg.get("clock_mode", "smartwatch-ring")
@@ -1462,9 +1501,23 @@ def run_gui() -> int:
         rwin.show()
         return app.exec()
     app.setQuitOnLastWindowClosed(False)
-    dock = CyberConkyDock()
-    dock.show()
+    force_show = ("--show" in sys.argv) or ("--autostart" not in sys.argv)
+    dock = CyberConkyDock(force_show=force_show)
+    dock.showNormal()
     dock.raise_()
+    if force_show:
+        dock.activateWindow()
+    try:
+        g = dock._screen_avail()
+        g_str = f"{g.width()}x{g.height()}" if g else "unknown"
+        with open(LOG_PATH, "a", encoding="utf-8") as lf:
+            lf.write(
+                f"[{datetime.now().strftime('%H:%M:%S')}] CyberConky v{APP_VERSION} visible at "
+                f"({dock.x()},{dock.y()}) {dock.width()}x{dock.height()} on {app.platformName()} "
+                f"(screen={g_str}, force_show={force_show})\n"
+            )
+    except Exception:
+        pass
     QTimer.singleShot(350, dock._apply_position)
     QTimer.singleShot(1500, dock._apply_position)
     QTimer.singleShot(4500, dock._apply_position)
