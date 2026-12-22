@@ -46,9 +46,30 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
     elif os.environ.get("WAYLAND_DISPLAY"):
         os.environ["QT_QPA_PLATFORM"] = "wayland"
 
-APP_VERSION = "2.5.3"
+APP_VERSION = "2.6.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
+THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
+LOG_PATH = Path("/tmp/cyberconky.log")
+
+THEME_TO_ACCENT = {
+    "cryo-cyan": "cryo-cyan",
+    "emerald-matrix": "emerald",
+    "ultraviolet": "ultraviolet",
+    "obsidian-gold": "gold",
+    "cyber-crimson": "crimson",
+    "stealth-carbon": "carbon",
+    "neon-tokyo": "neon-pink",
+    "cobalt-horizon": "cobalt",
+    "solar-amber": "amber",
+    "phantom-violet": "ultraviolet",
+    "blood-moon": "crimson",
+    "midnight-jade": "emerald",
+    "deep-ocean": "cobalt",
+    "orbital-sleep": "cryo-cyan",
+    "titanium-light": "titanium",
+    "arctic-frost": "titanium",
+}
 
 CLOCK_TEMPLATES = [
     "smartwatch-ring",      # WearOS / Watch Ultra concentric CPU/RAM/Sec glowing arcs + digital center
@@ -76,7 +97,8 @@ ACCENTS = {
     "emerald":     ("#2ef2a4", "#6aff9c"),
     "ultraviolet": ("#c58aff", "#ff4d79"),
     "gold":        ("#f5c542", "#38ecff"),
-    "crimson":     ("#ff2a5f", "#38ecff"),
+    "crimson":     ("#ff2a5f", "#ff8a9e"),
+    "carbon":      ("#94e2ff", "#64748b"),
     "titanium":    ("#0284c7", "#0d9488"),
     "amber":       ("#ffb830", "#6aff9c"),
     "neon-pink":   ("#ff3eb5", "#38ecff"),
@@ -698,7 +720,7 @@ def run_gui() -> int:
             ws.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
             ws.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
 
-            html = """<!doctype html><html><head><meta charset="utf-8"><style>
+            html = r"""<!doctype html><html><head><meta charset="utf-8"><style>
             *{box-sizing:border-box;margin:0;padding:0}
             body{background:transparent;color:#e0f2fe;font-family:'JetBrains Mono',Consolas,monospace;overflow:hidden;padding:2px}
             .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:linear-gradient(95deg,rgba(2,12,26,.96),rgba(6,24,44,.94),rgba(2,12,26,.96));border:1px solid rgba(56,236,255,.45)}
@@ -989,7 +1011,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 2)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.5")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.6")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setStyleSheet("font-size: 8.5px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
@@ -1063,16 +1085,13 @@ def run_gui() -> int:
             self.info_lbl = QLabel("Collecting real system telemetry...")
             self.info_lbl.setWordWrap(True)
             self.info_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            # Subtle dark shadow ensures razor-sharp legibility on BOTH dark & bright daylight wallpapers while staying 100% transparent!
-            sh = QGraphicsDropShadowEffect(self.info_lbl)
-            sh.setBlurRadius(6)
-            sh.setOffset(1, 1)
-            sh.setColor(QColor(0, 0, 0, 225))
-            self.info_lbl.setGraphicsEffect(sh)
+            # Note: Avoid QGraphicsDropShadowEffect on WA_TranslucentBackground (breaks visibility on VirtualBox VMSVGA!)
             bv.addWidget(self.info_lbl, 1)
 
             pv.addWidget(self.body_widget, 1)
             outer.addWidget(self.panel)
+            self._theme_mtime = 0.0
+            self._sync_from_system_theme(force=True)
             self._apply_style()
 
             scr = QApplication.primaryScreen()
@@ -1096,6 +1115,10 @@ def run_gui() -> int:
             self.t_anchor.timeout.connect(self._check_screen_anchor)
             self.t_anchor.start(2500)
 
+            self.t_theme = QTimer(self)
+            self.t_theme.timeout.connect(self._sync_from_system_theme)
+            self.t_theme.start(2200)
+
             if self.cfg.get("collapsed"):
                 self._set_collapsed(True, persist=False)
             else:
@@ -1104,6 +1127,27 @@ def run_gui() -> int:
             self._tick_clock()
             self._refresh_local_async()
             self._refresh_markets_async()
+
+        def _sync_from_system_theme(self, force: bool = False):
+            try:
+                if not THEME_STATE_PATH.exists():
+                    return
+                mt = THEME_STATE_PATH.stat().st_mtime
+                if not force and mt == self._theme_mtime:
+                    return
+                self._theme_mtime = mt
+                for line in THEME_STATE_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("CYBERDECK_THEME="):
+                        tname = line.split("=", 1)[1].strip()
+                        acc = THEME_TO_ACCENT.get(tname)
+                        if acc and (self.cfg.get("accent") != acc or self.cfg.get("clock_theme") != acc):
+                            self.cfg["accent"] = acc
+                            self.cfg["clock_theme"] = acc
+                            save_cfg(self.cfg)
+                            self._apply_style()
+                        break
+            except Exception:
+                pass
 
         def _screen_avail(self):
             scr = QApplication.primaryScreen()
@@ -1116,6 +1160,44 @@ def run_gui() -> int:
                 return 202, 30
             return 326, min(790, max(620, max_h))
 
+        def _sync_wayland_right_rule(self, x: int, y: int):
+            """On native Wayland (where client move() is ignored), write exact right-edge KWin rule dynamically."""
+            if not sys.platform.startswith("linux"):
+                return
+            if os.environ.get("QT_QPA_PLATFORM") == "xcb":
+                return
+            try:
+                kwin_rules = Path.home() / ".config" / "kwinrulesrc"
+                kwin_rules.parent.mkdir(parents=True, exist_ok=True)
+                content = (
+                    "[1]\n"
+                    "Description=CyberConky Right-Edge Transparent HUD\n"
+                    "desktops=\\0\n"
+                    "desktopsrule=2\n"
+                    "noborder=true\n"
+                    "noborderrule=2\n"
+                    f"position={x},{y}\n"
+                    "positionrule=3\n"
+                    "skippager=true\n"
+                    "skippagerrule=2\n"
+                    "skipswitcher=true\n"
+                    "skipswitcherrule=2\n"
+                    "skiptaskbar=true\n"
+                    "skiptaskbarrule=2\n"
+                    "wmclass=cyberconky\n"
+                    "wmclasscomplete=false\n"
+                    "wmclassmatch=2\n\n"
+                    "[General]\n"
+                    "count=1\n"
+                    "rules=1\n"
+                )
+                kwin_rules.write_text(content, encoding="utf-8")
+                qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+                if qdbus:
+                    subprocess.Popen([qdbus, "org.kde.KWin", "/KWin", "reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
         def _apply_position(self):
             g = self._screen_avail()
             if not g:
@@ -1124,8 +1206,9 @@ def run_gui() -> int:
             w, h = self._panel_dims()
             self.setFixedSize(w, h)
             if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
-                x = g.right() - w - 6
+                x = max(g.left() + 4, g.right() - w - 8)
                 y = g.top() + 8
+                self._sync_wayland_right_rule(x, y)
             else:
                 x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.right() - w - 4))
                 y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.bottom() - h - 4))
@@ -1185,15 +1268,20 @@ def run_gui() -> int:
 
         def _apply_style(self):
             c1, c2 = ACCENTS.get(self.cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
+            qc1 = QColor(c1)
             bg_mode = self.cfg.get("bg_mode", "transparent")
             alpha = int((int(self.cfg.get("opacity", 32)) / 100.0) * 255)
             if bg_mode == "solid":
-                bg_css = f"background: rgba(4, 9, 20, 238); border: 1px solid {c1}; border-radius: 5px;"
+                bg_css = f"background: rgba(4, 9, 20, 238); border: 1.5px solid {c1}; border-left: 3px solid {c2}; border-radius: 6px;"
             elif bg_mode == "glass":
-                bg_css = f"background: rgba(5, 11, 22, {max(40, alpha)}); border: 1px solid {c1}; border-radius: 5px;"
+                bg_css = f"background: rgba(5, 11, 22, {max(65, alpha)}); border: 1.5px solid {c1}; border-left: 3px solid {c2}; border-radius: 6px;"
             else:
-                # Default TRANSPARENT mode: stays transparent across ALL dark & light themes!
-                bg_css = f"background: rgba(4, 10, 20, 38); border: 1px solid rgba(56, 236, 255, 110); border-radius: 5px;"
+                # Default TRANSPARENT mode: theme-matched border & corner accent + legible subtle dark glass tint!
+                bg_css = (
+                    f"background: rgba(4, 10, 20, 112); "
+                    f"border: 1.5px solid rgba({qc1.red()}, {qc1.green()}, {qc1.blue()}, 175); "
+                    f"border-left: 3px solid {c2}; border-radius: 6px;"
+                )
 
             cc1, cc2 = ACCENTS.get(self.cfg.get("clock_theme") or self.cfg.get("accent", "cryo-cyan"), (c1, c2))
             cm = self.cfg.get("clock_mode", "smartwatch-ring")
@@ -1205,13 +1293,13 @@ def run_gui() -> int:
                 QFrame#hudPanel {{ {bg_css} }}
                 QLabel {{ color: #eefbff; font-family: 'JetBrains Mono', monospace; font-size: 9px; background: transparent; }}
                 QPushButton {{
-                    background: rgba(5, 15, 28, 175); color: {c1};
+                    background: rgba(5, 15, 28, 185); color: {c1};
                     border: 1px solid {c1}; border-radius: 3px;
                     font-family: 'JetBrains Mono', monospace; font-size: 9px; font-weight: 700; padding: 0px;
                 }}
                 QPushButton:hover {{ color: #ffffff; border-color: {c2}; background: rgba(12, 34, 56, 225); }}
                 QProgressBar {{
-                    background: rgba(6, 18, 32, 130); border: 1px solid {c1};
+                    background: rgba(6, 18, 32, 150); border: 1px solid {c1};
                     border-radius: 3px; text-align: center; color: #ffffff; height: 11px; font-size: 8px;
                 }}
                 QProgressBar::chunk {{ background: {c2}; }}
@@ -1220,7 +1308,7 @@ def run_gui() -> int:
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.5")
+            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.6")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -1373,4 +1461,14 @@ def run_gui() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(run_gui())
+    try:
+        sys.exit(run_gui())
+    except Exception:
+        import traceback
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as lf:
+                lf.write(f"\n[{datetime.now().isoformat()}] CyberConky crash:\n")
+                lf.write(traceback.format_exc())
+        except Exception:
+            pass
+        raise
