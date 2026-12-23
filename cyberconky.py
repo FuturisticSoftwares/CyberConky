@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.9.1"
+APP_VERSION = "3.0.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -102,6 +102,9 @@ DEFAULT_CFG = {
     "pinned_right": True,
     "custom_x": None,
     "custom_y": None,
+    "custom_width": None,            # User-resized panel width (px) — None = auto
+    "custom_height": None,           # User-resized panel height (px) — None = auto
+    "col_mode": "auto",              # "auto" | "1" | "2" | "3" (auto expands columns to the LEFT on resize!)
 }
 
 ACCENTS = {
@@ -1292,6 +1295,17 @@ def run_gui() -> int:
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(self._c2)
                     p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
+                    # Subtle glowing corner resize grips (Bottom-Left & Bottom-Right) so edge-resizing is effortless
+                    grip_pen = QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), 195), 1.6)
+                    p.setPen(grip_pen)
+                    h_f = float(self.height())
+                    w_f = float(self.width())
+                    # Bottom-left grip lines (primary left-expansion handle)
+                    p.drawLine(int(6), int(h_f - 12), int(12), int(h_f - 6))
+                    p.drawLine(int(6), int(h_f - 8), int(8), int(h_f - 6))
+                    # Bottom-right grip lines
+                    p.drawLine(int(w_f - 12), int(h_f - 6), int(w_f - 6), int(h_f - 12))
+                    p.drawLine(int(w_f - 8), int(h_f - 6), int(w_f - 6), int(h_f - 8))
             except Exception:
                 pass
             finally:
@@ -1311,6 +1325,11 @@ def run_gui() -> int:
                 self.cfg["custom_y"] = None
                 save_cfg(self.cfg)
             self._drag_pos = None
+            self._resize_edges = None
+            self._resize_origin_pos = None
+            self._resize_origin_geom = None
+            self._is_programmatic_resize = False
+            self._active_cols = 1
             self._last_screen_geom = None
             self._last_kwin_content = None
             self._anim_frame = 0
@@ -1337,9 +1356,10 @@ def run_gui() -> int:
             self.setObjectName("cyberconky")
             self.setWindowTitle("CyberConky")
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setMouseTracking(True)
             if not force_show:
                 self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-            # Frameless normal Window (positioned dynamically on Right Edge — NEVER hidden behind Plasma 6 desktop!)
+            # Frameless normal Window (freely resizable & draggable, docked on Right Edge!)
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.Window
@@ -1351,19 +1371,26 @@ def run_gui() -> int:
 
             self.panel = HudPanelFrame()
             self.panel.setObjectName("hudPanel")
+            self.panel.setMouseTracking(True)
             pv = QVBoxLayout(self.panel)
             pv.setContentsMargins(10, 6, 10, 8)
             pv.setSpacing(3)
 
-            # UPPER PANEL HEADER BAR — ALL Mini Buttons Neatly Aligned on Top-Right!
+            # UPPER PANEL HEADER BAR — ALL Mini Buttons + 1-Click Left-Column Expander [◫]!
             top_bar = QHBoxLayout()
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.9")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.0")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.grip_lbl.setToolTip("Drag header to move • Drag left/bottom edges or corners to resize & auto-add left columns!")
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
+
+            self.cols_btn = QPushButton("◫")
+            self.cols_btn.setFixedSize(22, 19)
+            self.cols_btn.setToolTip("Expand / Cycle Left Columns (1C → 2C → 3C) — or drag the left border freely to resize!")
+            self.cols_btn.clicked.connect(self._cycle_columns)
 
             self.anon_btn = QPushButton("🛡")
             self.anon_btn.setFixedSize(20, 19)
@@ -1392,12 +1419,12 @@ def run_gui() -> int:
 
             self.pin_btn = QPushButton("⇥")
             self.pin_btn.setFixedSize(20, 19)
-            self.pin_btn.setToolTip("Snap & Lock Flush to Right Screen Edge")
+            self.pin_btn.setToolTip("Snap Flush to Right Screen Edge")
             self.pin_btn.clicked.connect(self._snap_right_edge)
 
             self.cfg_btn = QPushButton("⚙")
             self.cfg_btn.setFixedSize(20, 19)
-            self.cfg_btn.setToolTip("Configure CyberConky Transparency, Clock Templates & Themes")
+            self.cfg_btn.setToolTip("Configure CyberConky Transparency, Clock Templates, Fonts & Themes")
             self.cfg_btn.clicked.connect(self._open_config)
 
             self.toggle_btn = QPushButton("▶")
@@ -1405,6 +1432,7 @@ def run_gui() -> int:
             self.toggle_btn.setToolTip("Collapse / Expand CyberConky Right-Edge HUD")
             self.toggle_btn.clicked.connect(self._toggle_collapse)
 
+            top_bar.addWidget(self.cols_btn)
             top_bar.addWidget(self.anon_btn)
             top_bar.addWidget(self.rot_btn)
             top_bar.addWidget(self.face_btn)
@@ -1415,41 +1443,111 @@ def run_gui() -> int:
             top_bar.addWidget(self.toggle_btn)
             pv.addLayout(top_bar)
 
-            # Collapsible Body Container — Tightly Top-Aligned Right Under CPU & RAM Bars!
+            # Collapsible Responsive Multi-Column Body Container
+            # Columns expand dynamically TO THE LEFT: [Far-Left Col 2] | [Mid-Left Col 1] | [Right Anchor Col 0 (Clock+Bars+Cards)]
             self.body_widget = QWidget()
-            bv = QVBoxLayout(self.body_widget)
-            bv.setContentsMargins(2, 0, 2, 0)
-            bv.setSpacing(3)
+            self.body_widget.setMouseTracking(True)
+            body_h = QHBoxLayout(self.body_widget)
+            body_h.setContentsMargins(0, 0, 0, 0)
+            body_h.setSpacing(6)
+
+            def _make_col_scroll():
+                sc = QScrollArea()
+                sc.setWidgetResizable(True)
+                sc.setFrameShape(QFrame.Shape.NoFrame)
+                sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                sc.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                sc.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }")
+                sc.viewport().setStyleSheet("background: transparent;")
+                lbl = QLabel("")
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+                lbl.setWordWrap(True)
+                lbl.setContentsMargins(2, 1, 2, 0)
+                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                sc.setWidget(lbl)
+                return sc, lbl
+
+            # Far-Left Overflow Column (auto-shown when resized wide to 3 columns)
+            self.left2_wrap = QFrame()
+            self.left2_wrap.setObjectName("colPane")
+            l2v = QVBoxLayout(self.left2_wrap)
+            l2v.setContentsMargins(0, 0, 4, 0)
+            l2v.setSpacing(0)
+            self.left2_scroll, self.left2_lbl = _make_col_scroll()
+            l2v.addWidget(self.left2_scroll, 1)
+            self.left2_wrap.hide()
+            body_h.addWidget(self.left2_wrap, 1)
+
+            # Mid-Left Overflow Column (auto-shown to the LEFT when resized to 2+ columns!)
+            self.left1_wrap = QFrame()
+            self.left1_wrap.setObjectName("colPane")
+            l1v = QVBoxLayout(self.left1_wrap)
+            l1v.setContentsMargins(0, 0, 4, 0)
+            l1v.setSpacing(0)
+            self.left1_scroll, self.left1_lbl = _make_col_scroll()
+            l1v.addWidget(self.left1_scroll, 1)
+            self.left1_wrap.hide()
+            body_h.addWidget(self.left1_wrap, 1)
+
+            # Right Anchor Column (Clock + CPU/RAM Bars + Primary Category Cards)
+            self.right_wrap = QWidget()
+            rv = QVBoxLayout(self.right_wrap)
+            rv.setContentsMargins(0, 0, 0, 0)
+            rv.setSpacing(3)
 
             self.watch_clock = SmartWatchHudClock()
-            bv.addWidget(self.watch_clock, 0, Qt.AlignmentFlag.AlignHCenter)
+            rv.addWidget(self.watch_clock, 0, Qt.AlignmentFlag.AlignHCenter)
 
             self.cpu_bar = QProgressBar()
             self.cpu_bar.setFormat("CPU %p%")
             self.mem_bar = QProgressBar()
             self.mem_bar.setFormat("RAM %p%")
-            bv.addWidget(self.cpu_bar)
-            bv.addWidget(self.mem_bar)
+            rv.addWidget(self.cpu_bar)
+            rv.addWidget(self.mem_bar)
 
-            self.info_scroll = QScrollArea()
-            self.info_scroll.setWidgetResizable(True)
-            self.info_scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self.info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.info_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self.info_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }")
-            self.info_scroll.viewport().setStyleSheet("background: transparent;")
-
-            self.info_lbl = QLabel("Collecting real system telemetry...")
-            self.info_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-            self.info_lbl.setWordWrap(True)
-            self.info_lbl.setContentsMargins(2, 1, 2, 0)
-            self.info_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self.info_scroll.setWidget(self.info_lbl)
-            # Top-aligned directly beneath CPU/RAM bars (auto-expands to full content height; scrolls only if > screen height!)
-            bv.addWidget(self.info_scroll, 1)
+            self.info_scroll, self.info_lbl = _make_col_scroll()
+            self.info_lbl.setText("Collecting real system telemetry...")
+            rv.addWidget(self.info_scroll, 1)
+            body_h.addWidget(self.right_wrap, 1)
 
             pv.addWidget(self.body_widget, 1)
+
+            # Subtle Bottom Resize Hint Strip (interactive edge-resize footer!)
+            self.resize_footer = QHBoxLayout()
+            self.resize_footer.setContentsMargins(2, 0, 2, 0)
+            self.resize_footer.setSpacing(4)
+            self.grip_bl = QLabel("◺")
+            self.grip_bl.setCursor(Qt.CursorShape.SizeBDiagCursor)
+            self.grip_bl.setToolTip("Drag bottom-left corner to widen left columns or adjust height")
+            self.resize_hint = QLabel("DRAG EDGES TO RESIZE · AUTO LEFT-COLUMNS")
+            self.resize_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.grip_br = QLabel("◿")
+            self.grip_br.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            self.grip_br.setToolTip("Drag bottom-right corner to resize")
+            self.resize_footer.addWidget(self.grip_bl)
+            self.resize_footer.addWidget(self.resize_hint, 1)
+            self.resize_footer.addWidget(self.grip_br)
+            self.resize_footer_w = QWidget()
+            self.resize_footer_w.setLayout(self.resize_footer)
+            self.resize_footer_w.setFixedHeight(13)
+            pv.addWidget(self.resize_footer_w)
+
+            self._save_resize_timer = QTimer(self)
+            self._save_resize_timer.setSingleShot(True)
+            self._save_resize_timer.timeout.connect(self._persist_resized_geom)
+
+            # Wire mouse-tracking & eventFilter across child panes so edge/corner resizing works smoothly anywhere on border!
+            for w_track in (
+                self.panel, self.body_widget, self.right_wrap, self.left1_wrap, self.left2_wrap,
+                self.info_scroll, self.info_scroll.viewport(), self.info_lbl,
+                self.left1_scroll, self.left1_scroll.viewport(), self.left1_lbl,
+                self.left2_scroll, self.left2_scroll.viewport(), self.left2_lbl,
+                self.resize_footer_w, self.grip_bl, self.grip_br, self.resize_hint,
+            ):
+                w_track.setMouseTracking(True)
+                w_track.installEventFilter(self)
+
             outer.addWidget(self.panel)
             self._theme_mtime = 0.0
             self._sync_from_system_theme(force=True)
@@ -1536,24 +1634,54 @@ def run_gui() -> int:
             scr = QApplication.primaryScreen()
             return scr.availableGeometry() if scr else None
 
+        def _unit_col_width(self) -> int:
+            fs = max(8, min(20, int(self.cfg.get("font_size", 9))))
+            return max(320, int(340 + (fs - 9) * 20))
+
+        def _compute_active_columns(self, total_w: int) -> int:
+            if self.cfg.get("collapsed"):
+                return 1
+            unit = self._unit_col_width()
+            if total_w >= int(unit * 2.55):
+                return 3
+            if total_w >= int(unit * 1.62):
+                return 2
+            return 1
+
         def _panel_dims(self):
             g = self._screen_avail()
             scr_w = g.width() if g else 1920
             max_h = (g.height() - 10) if g else 980
             if self.cfg.get("collapsed"):
-                return 202, 30
-            # Auto-expand panel width & height dynamically based on active font size (8..20 px) & displayed details!
-            fs = max(8, min(20, int(self.cfg.get("font_size", 9))))
-            max_w = max(360, int(scr_w * 0.48))
-            w = min(max_w, max(344, int(344 + (fs - 9) * 28)))
-            text_w = w - 28
-            self.info_lbl.setFixedWidth(text_w)
-            lbl_h = self.info_lbl.heightForWidth(text_w)
-            if lbl_h < 220:
-                lbl_h = self.info_lbl.sizeHint().height()
-            clk_h = self.watch_clock.height() or (78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114)
-            exact_h = 24 + clk_h + 26 + 32 + lbl_h + 12
-            target_h = min(max_h, max(480, exact_h))
+                return 222, 30
+            unit = self._unit_col_width()
+            max_w = max(360, int(scr_w - 24))
+            cmode = str(self.cfg.get("col_mode", "auto"))
+            cw = self.cfg.get("custom_width")
+            ch = self.cfg.get("custom_height")
+            if cw is not None:
+                w = max(310, min(max_w, int(cw)))
+            elif cmode == "3":
+                w = min(max_w, int(unit * 3 + 16))
+            elif cmode == "2":
+                w = min(max_w, int(unit * 2 + 10))
+            else:
+                w = min(max_w, unit)
+
+            if ch is not None:
+                target_h = max(240, min(max_h, int(ch)))
+            else:
+                cols = self._compute_active_columns(w)
+                clk_h = self.watch_clock.height() or (78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114)
+                col_w = max(240, int((w - 26 - (cols - 1) * 8) / cols))
+                r_h = self.info_lbl.heightForWidth(col_w)
+                if r_h < 140:
+                    r_h = self.info_lbl.sizeHint().height()
+                right_total = 38 + clk_h + 28 + r_h + 18
+                l1_h = (38 + self.left1_lbl.heightForWidth(col_w) + 18) if cols >= 2 else 0
+                l2_h = (38 + self.left2_lbl.heightForWidth(col_w) + 18) if cols >= 3 else 0
+                exact_h = max(right_total, l1_h, l2_h)
+                target_h = min(max_h, max(380 if cols >= 2 else 480, int(exact_h)))
             return int(w), int(target_h)
 
         def _reconfigure_kwin(self):
@@ -1582,9 +1710,9 @@ def run_gui() -> int:
 
         def _sync_kwin_rule(self, x: int, y: int, rule_mode: int = 3, force_reconfigure: bool = False):
             """
-            Snap CyberConky flush right on Wayland & X11 AND keep it 100% DRAGGABLE anywhere!
+            Snap CyberConky flush right on Wayland & X11 AND keep it 100% DRAGGABLE & RESIZABLE!
             rule_mode=2 (Force) snaps live immediately -> auto-relaxes 450ms later to rule_mode=3
-            (Apply Initially), so the user can drag CyberConky freely anywhere with 0ms lag!
+            (Apply Initially), so dragging AND edge-resizing work freely with 0ms lag!
             """
             if not sys.platform.startswith("linux"):
                 return
@@ -1624,7 +1752,6 @@ def run_gui() -> int:
                 if changed or force_reconfigure:
                     self._reconfigure_kwin()
                 if rule_mode == 2:
-                    # Relax Force -> Apply Initially (3) right after KWin finishes snapping so dragging works immediately!
                     QTimer.singleShot(450, lambda rx=x, ry=y: self._sync_kwin_rule(rx, ry, rule_mode=3, force_reconfigure=True))
             except Exception:
                 pass
@@ -1635,23 +1762,52 @@ def run_gui() -> int:
                 return
             self._last_screen_geom = g
             w, h = self._panel_dims()
-            self.setFixedSize(w, h)
-            if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
-                x = max(g.left() + 4, g.left() + g.width() - w - 4)
-                y = g.top() + 6
-                rm = 2 if force_reconfigure else 3
-                self._sync_kwin_rule(x, y, rule_mode=rm, force_reconfigure=force_reconfigure)
-            else:
-                x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.left() + g.width() - w - 4))
-                y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.top() + g.height() - h - 4))
-                self._sync_kwin_rule(x, y, rule_mode=0, force_reconfigure=force_reconfigure)
-            self.move(x, y)
+            self._is_programmatic_resize = True
+            try:
+                if self.cfg.get("collapsed"):
+                    self.setMinimumSize(222, 30)
+                    self.setMaximumSize(222, 30)
+                    self.resize(222, 30)
+                else:
+                    self.setMinimumSize(310, 220)
+                    self.setMaximumSize(max(360, g.width() - 16), max(300, g.height() - 8))
+                    self.resize(w, h)
+                if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
+                    x = max(g.left() + 4, g.left() + g.width() - w - 4)
+                    y = g.top() + 6
+                    rm = 2 if force_reconfigure else 3
+                    self._sync_kwin_rule(x, y, rule_mode=rm, force_reconfigure=force_reconfigure)
+                else:
+                    x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.left() + g.width() - w - 4))
+                    y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.top() + g.height() - h - 4))
+                    self._sync_kwin_rule(x, y, rule_mode=0, force_reconfigure=force_reconfigure)
+                self.move(x, y)
+            finally:
+                self._is_programmatic_resize = False
 
         def _snap_right_edge(self):
             self.cfg["pinned_right"] = True
             self.cfg["custom_x"] = None
             self.cfg["custom_y"] = None
             save_cfg(self.cfg)
+            self._apply_position(force_reconfigure=True)
+
+        def _cycle_columns(self):
+            """1-Click expand/collapse left columns (1C -> 2C -> 3C -> 1C) expanding smoothly to the LEFT!"""
+            if self.cfg.get("collapsed"):
+                self._set_collapsed(False, persist=False)
+            cur = self._active_cols
+            nxt = 2 if cur == 1 else (3 if cur == 2 else 1)
+            unit = self._unit_col_width()
+            g = self._screen_avail()
+            max_w = (g.width() - 24) if g else 1880
+            new_w = min(max_w, unit if nxt == 1 else (int(unit * 2 + 10) if nxt == 2 else int(unit * 3 + 16)))
+            self.cfg["col_mode"] = str(nxt)
+            self.cfg["custom_width"] = int(new_w)
+            self.cfg["custom_height"] = None
+            save_cfg(self.cfg)
+            self._active_cols = nxt
+            self._render_info()
             self._apply_position(force_reconfigure=True)
 
         def _on_screen_changed(self, _rect=None):
@@ -1665,34 +1821,149 @@ def run_gui() -> int:
                 self._apply_position(force_reconfigure=True)
             elif self.cfg.get("pinned_right", True):
                 plat = QApplication.platformName() or ""
-                if plat != "wayland":
-                    w, _ = self._panel_dims()
-                    if abs(self.x() - (g.left() + g.width() - w - 4)) > 8:
+                if plat != "wayland" and self._resize_edges is None and self._drag_pos is None:
+                    if abs((self.x() + self.width()) - (g.left() + g.width() - 4)) > 12:
                         self._apply_position()
+
+        def _hit_resize_edges(self, local_pt):
+            """Detect if cursor is over a resize edge/corner (Left, Right, Bottom, Top-Left, Bottom-Left, Bottom-Right)."""
+            if self.cfg.get("collapsed"):
+                return None
+            x, y = int(local_pt.x()), int(local_pt.y())
+            w, h = self.width(), self.height()
+            m = 12
+            edges = Qt.Edge(0)
+            if x <= m:
+                edges |= Qt.Edge.LeftEdge
+            elif x >= w - m:
+                edges |= Qt.Edge.RightEdge
+            if y >= h - 16:
+                edges |= Qt.Edge.BottomEdge
+            elif y <= 5:
+                edges |= Qt.Edge.TopEdge
+            return edges if edges != Qt.Edge(0) else None
+
+        def _cursor_for_edges(self, edges):
+            if not edges:
+                return Qt.CursorShape.ArrowCursor
+            left = bool(edges & Qt.Edge.LeftEdge)
+            right = bool(edges & Qt.Edge.RightEdge)
+            top = bool(edges & Qt.Edge.TopEdge)
+            bottom = bool(edges & Qt.Edge.BottomEdge)
+            if (left and bottom) or (right and top):
+                return Qt.CursorShape.SizeBDiagCursor
+            if (right and bottom) or (left and top):
+                return Qt.CursorShape.SizeFDiagCursor
+            if left or right:
+                return Qt.CursorShape.SizeHorCursor
+            if top or bottom:
+                return Qt.CursorShape.SizeVerCursor
+            return Qt.CursorShape.ArrowCursor
+
+        def _start_resize_or_move(self, local_pt, global_pt) -> bool:
+            edges = self._hit_resize_edges(local_pt)
+            plat = QApplication.platformName() or ""
+            if edges:
+                if plat == "wayland" and self.windowHandle() is not None:
+                    self.windowHandle().startSystemResize(edges)
+                    return True
+                self._resize_edges = edges
+                self._resize_origin_pos = global_pt
+                self._resize_origin_geom = self.geometry()
+                return True
+            if plat == "wayland" and self.windowHandle() is not None:
+                self.cfg["pinned_right"] = False
+                save_cfg(self.cfg)
+                self.windowHandle().startSystemMove()
+                return True
+            self._drag_pos = global_pt - self.frameGeometry().topLeft()
+            self.grip_lbl.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return True
+
+        def eventFilter(self, obj, evt):
+            et = evt.type()
+            if et == evt.Type.MouseMove and not self._resize_edges and self._drag_pos is None:
+                try:
+                    local_pt = self.mapFromGlobal(evt.globalPosition().toPoint())
+                    edges = self._hit_resize_edges(local_pt)
+                    self.setCursor(self._cursor_for_edges(edges))
+                except Exception:
+                    pass
+            elif et == evt.Type.MouseButtonPress and evt.button() == Qt.MouseButton.LeftButton:
+                try:
+                    g_pt = evt.globalPosition().toPoint()
+                    local_pt = self.mapFromGlobal(g_pt)
+                    edges = self._hit_resize_edges(local_pt)
+                    if edges or obj in (self.grip_bl, self.grip_br, self.resize_footer_w):
+                        if not edges:
+                            if obj == self.grip_bl:
+                                edges = Qt.Edge.LeftEdge | Qt.Edge.BottomEdge
+                            elif obj == self.grip_br:
+                                edges = Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+                            else:
+                                edges = Qt.Edge.BottomEdge
+                        plat = QApplication.platformName() or ""
+                        if plat == "wayland" and self.windowHandle() is not None:
+                            self.windowHandle().startSystemResize(edges)
+                        else:
+                            self._resize_edges = edges
+                            self._resize_origin_pos = g_pt
+                            self._resize_origin_geom = self.geometry()
+                        return True
+                except Exception:
+                    pass
+            return super().eventFilter(obj, evt)
 
         def mousePressEvent(self, e):
             if e.button() == Qt.MouseButton.LeftButton:
-                plat = QApplication.platformName() or ""
-                if plat == "wayland" and self.windowHandle() is not None:
-                    # Because kwinrulesrc auto-relaxed to Apply Initially (3), startSystemMove drags INSTANTLY!
-                    self.cfg["pinned_right"] = False
-                    save_cfg(self.cfg)
-                    self.windowHandle().startSystemMove()
-                    return
-                self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                self.grip_lbl.setCursor(Qt.CursorShape.ClosedHandCursor)
+                local_pt = e.position().toPoint()
+                global_pt = e.globalPosition().toPoint()
+                self._start_resize_or_move(local_pt, global_pt)
 
         def mouseMoveEvent(self, e):
+            global_pt = e.globalPosition().toPoint()
+            if self._resize_edges is not None and self._resize_origin_geom is not None:
+                dx = global_pt.x() - self._resize_origin_pos.x()
+                dy = global_pt.y() - self._resize_origin_pos.y()
+                r = self._resize_origin_geom
+                g = self._screen_avail()
+                min_w, min_h = 310, 220
+                max_w = (g.width() - 16) if g else 1880
+                max_h = (g.height() - 8) if g else 1040
+                nx, ny, nw, nh = r.x(), r.y(), r.width(), r.height()
+                if self._resize_edges & Qt.Edge.LeftEdge:
+                    new_w = max(min_w, min(max_w, r.width() - dx))
+                    nx = r.x() + (r.width() - new_w)
+                    nw = new_w
+                elif self._resize_edges & Qt.Edge.RightEdge:
+                    nw = max(min_w, min(max_w, r.width() + dx))
+                if self._resize_edges & Qt.Edge.BottomEdge:
+                    nh = max(min_h, min(max_h, r.height() + dy))
+                elif self._resize_edges & Qt.Edge.TopEdge:
+                    new_h = max(min_h, min(max_h, r.height() - dy))
+                    ny = r.y() + (r.height() - new_h)
+                    nh = new_h
+                self.setGeometry(int(nx), int(ny), int(nw), int(nh))
+                return
             if self._drag_pos is not None:
-                pos = e.globalPosition().toPoint() - self._drag_pos
+                pos = global_pt - self._drag_pos
                 g = self._screen_avail()
                 if g:
                     w, h = self.width(), self.height()
                     pos.setX(max(g.left(), min(pos.x(), g.right() - w)))
                     pos.setY(max(g.top(), min(pos.y(), g.bottom() - h)))
                 self.move(pos)
+                return
+            edges = self._hit_resize_edges(e.position().toPoint())
+            self.setCursor(self._cursor_for_edges(edges))
 
         def mouseReleaseEvent(self, _e):
+            if self._resize_edges is not None:
+                self._resize_edges = None
+                self._resize_origin_pos = None
+                self._resize_origin_geom = None
+                self._persist_resized_geom()
+                return
             if self._drag_pos is not None:
                 self._drag_pos = None
                 self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -1705,7 +1976,64 @@ def run_gui() -> int:
                     self.cfg["custom_y"] = self.y()
                     save_cfg(self.cfg)
 
+        def resizeEvent(self, evt):
+            super().resizeEvent(evt)
+            if self.cfg.get("collapsed"):
+                return
+            new_w = self.width()
+            new_h = self.height()
+            old_w = evt.oldSize().width() if evt.oldSize().isValid() else new_w
+            old_h = evt.oldSize().height() if evt.oldSize().isValid() else new_h
+            new_cols = self._compute_active_columns(new_w)
+            # Live auto-reflow whenever column count changes OR user resizes height/width!
+            if not self._is_programmatic_resize:
+                # Immediately record live user-resized dimensions in memory so Wayland startSystemResize NEVER snaps back!
+                self.cfg["custom_width"] = int(new_w)
+                self.cfg["custom_height"] = int(new_h)
+                # If user drags Bottom Edge upward (shrinking height below 600px while in 1-Col),
+                # automatically expand 1 column TO THE LEFT so categories spill into the Left Column!
+                if new_cols == 1 and new_h < 600 and new_h < old_h and abs(new_w - old_w) <= 6:
+                    unit = self._unit_col_width()
+                    g = self._screen_avail()
+                    max_w = (g.width() - 24) if g else 1880
+                    if max_w >= int(unit * 2 + 10):
+                        exp_w = min(max_w, int(unit * 2 + 10))
+                        self._is_programmatic_resize = True
+                        try:
+                            new_x = max((g.left() + 4) if g else 4, self.x() - (exp_w - new_w))
+                            self.setGeometry(int(new_x), int(self.y()), int(exp_w), int(new_h))
+                            new_w = exp_w
+                            new_cols = 2
+                            self.cfg["custom_width"] = int(exp_w)
+                        finally:
+                            self._is_programmatic_resize = False
+                self._save_resize_timer.start(350)
+            if new_cols != self._active_cols:
+                self._active_cols = new_cols
+            self._render_info(in_resize=True)
+
+        def _persist_resized_geom(self):
+            if self.cfg.get("collapsed"):
+                return
+            self.cfg["custom_width"] = int(self.width())
+            self.cfg["custom_height"] = int(self.height())
+            self.cfg["col_mode"] = "auto"
+            g = self._screen_avail()
+            if g and (g.right() - (self.x() + self.width())) <= 48:
+                self.cfg["pinned_right"] = True
+                self.cfg["custom_x"] = None
+                self.cfg["custom_y"] = None
+            else:
+                self.cfg["pinned_right"] = False
+                self.cfg["custom_x"] = int(self.x())
+                self.cfg["custom_y"] = int(self.y())
+            save_cfg(self.cfg)
+
         def mouseDoubleClickEvent(self, _e):
+            # Double-click resets cleanly back to auto-fit single-column right-edge dock
+            self.cfg["custom_width"] = None
+            self.cfg["custom_height"] = None
+            self.cfg["col_mode"] = "auto"
             self._snap_right_edge()
 
         def _resolve_colors(self):
@@ -1764,6 +2092,11 @@ def run_gui() -> int:
 
             self.setStyleSheet(f"""
                 QFrame#hudPanel {{ background: transparent; border: none; }}
+                QFrame#colPane {{
+                    background: transparent;
+                    border: none;
+                    border-right: {"none" if hide_bd else f"1px solid rgba({QColor(c1).red()},{QColor(c1).green()},{QColor(c1).blue()},95)"};
+                }}
                 QLabel {{ color: {font_col}; font-family: '{ff}', 'JetBrains Mono', monospace; font-size: {fs}px; background: transparent; }}
                 QPushButton {{
                     background: {btn_bg}; color: {c1};
@@ -1784,13 +2117,18 @@ def run_gui() -> int:
             self.grip_lbl.setStyleSheet(
                 f"color: {c1}; font-family: '{ff}', monospace; font-size: 9px; font-weight: 700; letter-spacing: 0.4px;"
             )
+            hint_col = f"rgba({QColor(c1).red()},{QColor(c1).green()},{QColor(c1).blue()},165)"
+            self.grip_bl.setStyleSheet(f"color:{c2};font-size:10px;font-weight:800;")
+            self.grip_br.setStyleSheet(f"color:{c2};font-size:10px;font-weight:800;")
+            self.resize_hint.setStyleSheet(f"color:{hint_col};font-size:7.5px;font-weight:700;letter-spacing:0.6px;")
             self._render_info()
             self._apply_position(force_reconfigure=True)
 
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.9")
+            self.resize_footer_w.setVisible(not state)
+            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.0{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -1876,7 +2214,7 @@ def run_gui() -> int:
             if not self.cfg.get("collapsed", False) and self.isVisible():
                 self._render_info()
 
-        def _render_info(self):
+        def _render_info(self, in_resize: bool = False):
             t = self.local_data
             m = self.market_data
             self.cpu_bar.setValue(int(t["cpu_pct"]))
@@ -2021,22 +2359,99 @@ def run_gui() -> int:
             # [05] LIVE CRYPTO & FOREX (USD)
             mkt_html = plain_lines([m["crypto"], m["forex_1"], m["forex_2"]])
 
-            parts = [
-                f"<div style=\"font-family:'{ff}','JetBrains Mono',monospace;font-size:{fs}px;\">",
-                category_card("01", "CYBER // ANONYMOUS & LOGS", f"[{sweep}]", anon_rows + log_box, first=True),
-                category_card("02", "SYSTEM HARDWARE & AUDIO", f"{chevrons}", hw_rows),
-                category_card("03", "NETWORK, SECURITY & AI", f"{eq_live}", net_rows),
-                category_card("04", "TOP LIVE PROCESSES", "SORT:CPU%", proc_html),
-                category_card("05", "LIVE CRYPTO & FOREX", f"{pulse_active} LIVE", mkt_html),
-                "</div>",
+            # Build all 5 separated category cards with vertical weights for smart dynamic right-to-left reflow!
+            cards = [
+                (14 + len(anon_logs[-5:]), "01", "CYBER // ANONYMOUS & LOGS", f"[{sweep}]", anon_rows + log_box),
+                (10, "02", "SYSTEM HARDWARE & AUDIO", f"{chevrons}", hw_rows),
+                (7,  "03", "NETWORK, SECURITY & AI", f"{eq_live}", net_rows),
+                (6,  "04", "TOP LIVE PROCESSES", "SORT:CPU%", proc_html),
+                (5,  "05", "LIVE CRYPTO & FOREX", f"{pulse_active} LIVE", mkt_html),
             ]
-            self.info_lbl.setText("".join(parts))
+
+            cur_w = self.width() if self.width() >= 300 else self._unit_col_width()
+            cols = self._compute_active_columns(cur_w)
+            self._active_cols = cols
+
+            # Dynamic height-balanced distribution: Right Anchor gets Clock+Bars + top card(s);
+            # overflow categories automatically spill into LEFT COLUMN PANE(S) as you resize!
+            clk_wt = 7 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 10
+            avail_h = max(240, self.height() - 48)
+            line_px = max(12.0, float(fs) + 4.5)
+            max_lines = max(14, int(avail_h / line_px))
+
+            right_cards = []
+            left1_cards = []
+            left2_cards = []
+
+            if cols == 1:
+                right_cards = cards
+            elif cols == 2:
+                # Right column starts with Clock+Bars (clk_wt) + [01] Anonymous & Logs;
+                # if tall enough, also holds [02] Hardware, while remaining categories automatically flow to LEFT column!
+                total_wt = clk_wt + sum(c[0] for c in cards)
+                half_wt = max(clk_wt + cards[0][0], int(total_wt * 0.50))
+                r_wt = clk_wt
+                for idx, c in enumerate(cards):
+                    if idx == 0 or (r_wt + c[0] <= min(half_wt, max_lines) and len(cards) - idx > 2):
+                        right_cards.append(c)
+                        r_wt += c[0]
+                    else:
+                        left1_cards.append(c)
+                if not left1_cards and len(right_cards) > 1:
+                    left1_cards.append(right_cards.pop())
+            else:
+                # 3 Columns: [Far-Left Col 2] | [Mid-Left Col 1] | [Right Anchor Col 0]
+                right_cards = [cards[0]]
+                rem = cards[1:]
+                # Split remaining cards cleanly by weight between Mid-Left and Far-Left columns
+                rem_total = sum(c[0] for c in rem)
+                mid_wt = 0
+                for idx, c in enumerate(rem):
+                    if idx == 0 or (mid_wt + c[0] <= max(rem_total * 0.55, 14) and idx < len(rem) - 1):
+                        left1_cards.append(c)
+                        mid_wt += c[0]
+                    else:
+                        left2_cards.append(c)
+                if not left2_cards and len(left1_cards) > 1:
+                    left2_cards.append(left1_cards.pop())
+
+            def _render_col_html(col_cards: list) -> str:
+                if not col_cards:
+                    return ""
+                chunks = [f"<div style=\"font-family:'{ff}','JetBrains Mono',monospace;font-size:{fs}px;\">"]
+                for i, (_wt, num, title, badge, body) in enumerate(col_cards):
+                    chunks.append(category_card(num, title, badge, body, first=(i == 0)))
+                chunks.append("</div>")
+                return "".join(chunks)
+
+            self.info_lbl.setText(_render_col_html(right_cards))
+            if cols >= 2:
+                self.left1_lbl.setText(_render_col_html(left1_cards))
+                if not self.left1_wrap.isVisible():
+                    self.left1_wrap.show()
+            else:
+                if self.left1_wrap.isVisible():
+                    self.left1_wrap.hide()
+            if cols >= 3:
+                self.left2_lbl.setText(_render_col_html(left2_cards))
+                if not self.left2_wrap.isVisible():
+                    self.left2_wrap.show()
+            else:
+                if self.left2_wrap.isVisible():
+                    self.left2_wrap.hide()
+
+            # Update header column indicator badge & resize footer hint
             if not self.cfg.get("collapsed", False):
-                w, target_h = self._panel_dims()
-                if abs(self.height() - target_h) > 6 or abs(self.width() - w) > 4:
-                    self.setFixedSize(w, target_h)
-                    if self.cfg.get("pinned_right", True):
-                        self._apply_position(force_reconfigure=True)
+                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.0{f' [{cols}C]' if cols > 1 else ''}")
+                self.cols_btn.setText(f"{cols}C")
+                self.resize_hint.setText(
+                    f"{cols}-COL HUD · {self.width()}×{self.height()} · DRAG EDGES TO RESIZE"
+                )
+                # Auto-size height ONLY when user has NOT manually set custom_height/custom_width!
+                if not in_resize and self.cfg.get("custom_height") is None and self.cfg.get("custom_width") is None and self._resize_edges is None:
+                    w, target_h = self._panel_dims()
+                    if abs(self.height() - target_h) > 8 or abs(self.width() - w) > 6:
+                        self._apply_position(force_reconfigure=False)
 
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
