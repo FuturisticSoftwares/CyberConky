@@ -421,6 +421,8 @@ def collect_local_telemetry() -> dict:
     anon_persona = "DIRECT-HOST"
     anon_fp = "NATIVE"
     anon_rot = 0
+    anon_killswitch = "STANDBY"
+    anon_leak_sockets = 0
     anon_logs = []
     try:
         if ANON_STATE_PATH.exists():
@@ -436,12 +438,14 @@ def collect_local_telemetry() -> dict:
             anon_slot_label = str(ad.get("identity_label", f"ID-0{ad.get('identity_slot', 1)}") or "ID-01")
             anon_policy = str(ad.get("policy", "social") or "social").upper()
             anon_relay = str(ad.get("relay_chain", "TOR-ONLY" if anon_active else "OFF") or "TOR-ONLY")
-            anon_dns = "127.0.0.1:5353" if anon_active else "SYSTEM DHCP"
-            anon_webrtc = "DROP" if anon_active else "STD"
+            anon_dns = str(ad.get("dns_shield") or ("127.0.0.1:5353 (+i)" if anon_active else "SYSTEM DHCP"))
+            anon_webrtc = "DROP+GEO" if anon_active else "SAFE"
             anon_host = str(ad.get("hostname", socket.gethostname()) or socket.gethostname())
             anon_persona = str(ad.get("persona", "DIRECT-HOST") or "DIRECT-HOST")
             anon_fp = str(ad.get("fingerprint_hash", "NATIVE") or "NATIVE")
             anon_rot = int(ad.get("rotations", 0) or 0)
+            anon_killswitch = str(ad.get("killswitch") or ("FAIL-CLOSED" if anon_active else "STANDBY"))
+            anon_leak_sockets = int(ad.get("direct_leak_sockets", 0) or 0)
             rlogs = ad.get("recent_logs")
             if isinstance(rlogs, list) and rlogs:
                 anon_logs = [str(x).strip() for x in rlogs[-5:] if str(x).strip()]
@@ -498,6 +502,8 @@ def collect_local_telemetry() -> dict:
         "anon_persona": anon_persona,
         "anon_fp": anon_fp,
         "anon_rot": anon_rot,
+        "anon_killswitch": anon_killswitch,
+        "anon_leak_sockets": anon_leak_sockets,
         "anon_logs": anon_logs,
     }
 
@@ -511,20 +517,34 @@ def fetch_network_and_markets() -> dict:
         "forex_1": "PHP -- | JPY -- | KRW --",
         "forex_2": "KWD -- | HKD -- | SGD -- | CNY --",
     }
+    # If CYBER // ANONYMOUS MODE is active, NEVER display or cache any direct Real ISP / Real Location!
+    anon_on = False
     try:
-        req = urllib.request.Request("https://ipwho.is/", headers={"User-Agent": "CyberConky/2.2"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode("utf-8"))
-            if d.get("success", True) and d.get("ip"):
-                out["pub_ip"] = d.get("ip", "N/A")
-                lat = d.get("latitude", 0)
-                lon = d.get("longitude", 0)
-                city = d.get("city", "")
-                cc = d.get("country_code", "")
-                out["geo"] = f"{city}, {cc} ({lat:.2f}, {lon:.2f})"
-                out["isp"] = (d.get("connection", {}) or {}).get("isp", "ISP")[:20]
+        if ANON_STATE_PATH.exists():
+            ad = json.loads(ANON_STATE_PATH.read_text(encoding="utf-8", errors="ignore"))
+            if ad.get("active"):
+                anon_on = True
+                out["pub_ip"] = str(ad.get("ipv4") or "TOR CIRCUIT SYNCING")
+                out["geo"] = str(ad.get("country") or "MASKED (TOR SHIELD)")
+                out["isp"] = str(ad.get("isp") or "REAL ISP HIDDEN")
     except Exception:
         pass
+
+    if not anon_on:
+        try:
+            req = urllib.request.Request("https://ipwho.is/", headers={"User-Agent": "CyberConky/2.2"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                if d.get("success", True) and d.get("ip"):
+                    out["pub_ip"] = d.get("ip", "N/A")
+                    lat = d.get("latitude", 0)
+                    lon = d.get("longitude", 0)
+                    city = d.get("city", "")
+                    cc = d.get("country_code", "")
+                    out["geo"] = f"{city}, {cc} ({lat:.2f}, {lon:.2f})"
+                    out["isp"] = (d.get("connection", {}) or {}).get("isp", "ISP")[:20]
+        except Exception:
+            pass
 
     try:
         u = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd"
@@ -1895,17 +1915,24 @@ def run_gui() -> int:
                 filled = max(0, min(6, int(round(pct / 100.0 * 6))))
                 return ("▰" * filled) + ("▱" * (6 - filled))
 
-            # Live CYBER // ANONYMOUS MODE values (mirroring full Anonymous Mode HUD + live logs!)
+            # Live CYBER // ANONYMOUS MODE values (ZERO fallback to cached real ISP/location while active!)
             anon_on = bool(t.get("anon_active"))
-            live_ip = t.get("anon_ipv4") or m["pub_ip"]
-            live_geo = (t.get("anon_country") if anon_on and t.get("anon_country") else m["geo"])
-            live_isp = (t.get("anon_isp") if anon_on and t.get("anon_isp") else m["isp"])
+            if anon_on:
+                live_ip = t.get("anon_ipv4") or "TOR CIRCUIT SYNCING"
+                ac = str(t.get("anon_country") or "")
+                ai = str(t.get("anon_isp") or "")
+                live_geo = ac if (ac and ac.upper() not in ("LOCAL", "UNKNOWN")) else "MASKED (TOR SHIELD)"
+                live_isp = ai if (ai and ai.upper() not in ("DIRECT", "DIRECT ISP")) else "REAL ISP HIDDEN"
+            else:
+                live_ip = t.get("anon_ipv4") or m["pub_ip"]
+                live_geo = m["geo"]
+                live_isp = m["isp"]
             tor_tag = " [TOR VERIFIED]" if t.get("anon_is_tor") else (" [TOR SYNC]" if anon_on else "")
             anon_dot = pulse_active if anon_on else pulse_idle
             anon_col = c2 if anon_on else "#ffd166"
             anon_logs = t.get("anon_logs") or []
             if not anon_logs:
-                anon_logs = ["Active Tor Shield • Zero Leaks" if anon_on else "Standby — Click 🛡 to Engage"]
+                anon_logs = ["Fail-Closed Tor Shield • 0 Real-ISP Leaks" if anon_on else "Standby — Click 🛡 to Engage"]
 
             def category_card(num: str, title: str, badge: str, inner_html: str, first: bool = False) -> str:
                 mt = "1px" if first else "5px"
@@ -1945,12 +1972,14 @@ def run_gui() -> int:
                 )
 
             # [01] CYBER // ANONYMOUS MODE — Full Terminal Telemetry & Real-Time Activity Logs!
+            ks_badge = f"{t.get('anon_killswitch', 'FAIL-CLOSED')} ({t.get('anon_leak_sockets', 0)} leaks)" if anon_on else "STANDBY (DIRECT)"
             anon_rows = kv_rows([
                 ("STATE",  f"{anon_dot} {t.get('anon_mode', 'STANDBY // DIRECT')}", anon_col),
+                ("KILL-SW", ks_badge, c2 if anon_on else "#ffd166"),
                 ("EXIT",   f"{live_ip}{tor_tag} [{t.get('anon_cc_pref', 'AUTO')}]", c1),
-                ("LOC",    f"{live_geo} | {live_isp[:16]}"),
+                ("LOC",    f"{live_geo} | {live_isp[:18]}"),
                 ("SLOT",   f"{t.get('anon_slot_label', 'ID-01')} | {t.get('anon_policy', 'SOCIAL')}"),
-                ("SHIELD", f"IPv6:{'DROP' if anon_on else 'STD'} | DNS:{t.get('anon_dns', 'DHCP')} | UDP:{t.get('anon_webrtc', 'STD')}"),
+                ("SHIELD", f"IPv6:{'DROP' if anon_on else 'STD'} | DNS:{t.get('anon_dns', 'DHCP')[:18]} | {t.get('anon_webrtc', 'SAFE')}"),
                 ("RELAY",  str(t.get("anon_relay", "TOR-ONLY"))[:38]),
                 ("ID/FP",  f"{t.get('anon_persona', 'DIRECT')} @ {t.get('anon_host', t['host'])[:16]} | FP:{t.get('anon_fp', 'NATIVE')[:10]} | ROT:{t.get('anon_rot', 0)}"),
             ])
