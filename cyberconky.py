@@ -45,7 +45,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -1219,15 +1219,43 @@ def run_gui() -> int:
                 return 202, 30
             return 326, min(790, max(520, max_h))
 
-        def _sync_kwin_rule(self, x: int, y: int):
-            """Keep ~/.config/kwinrulesrc clean (NO below=true / NO off-screen clamp; avoid live KWin reconfigure races)."""
+        def _reconfigure_kwin(self):
+            """Ask KWin (Wayland/X11) to apply updated kwinrulesrc immediately."""
+            try:
+                for cmd in (
+                    ["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"],
+                    ["qdbus", "org.kde.KWin", "/KWin", "reconfigure"],
+                    [
+                        "dbus-send", "--session", "--type=method_call",
+                        "--dest=org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure",
+                    ],
+                ):
+                    if shutil.which(cmd[0]):
+                        subprocess.run(
+                            cmd,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                            check=False,
+                        )
+                        return True
+            except Exception:
+                pass
+            return False
+
+        def _sync_kwin_rule(self, x: int, y: int, lock_pos: bool = True, force_reconfigure: bool = False):
+            """Keep ~/.config/kwinrulesrc synced so kwin_wayland pins CyberConky flush to the far-right edge!"""
             if not sys.platform.startswith("linux"):
                 return
             try:
-                is_xcb = (os.environ.get("QT_QPA_PLATFORM") == "xcb") or (QApplication.platformName() == "xcb")
+                plat = QApplication.platformName() or os.environ.get("QT_QPA_PLATFORM", "")
+                if plat == "offscreen":
+                    return
                 kwin_rules = Path.home() / ".config" / "kwinrulesrc"
                 kwin_rules.parent.mkdir(parents=True, exist_ok=True)
-                pos_lines = "" if is_xcb else f"position={x},{y}\npositionrule=3\n"
+                # positionrule=2 (Force) guarantees kwin_wayland snaps CyberConky flush to the right monitor edge
+                # at startup, on resolution changes, and on collapse/expand! Relaxed cleanly if user drags it.
+                pos_lines = f"position={x},{y}\npositionrule=2\n" if lock_pos else ""
                 content = (
                     "[1]\n"
                     "Description=CyberConky Right-Edge Transparent HUD\n"
@@ -1250,13 +1278,16 @@ def run_gui() -> int:
                     "rules=1\n"
                 )
                 existing = kwin_rules.read_text(encoding="utf-8", errors="ignore") if kwin_rules.exists() else ""
-                if existing != content:
+                changed = (existing != content)
+                if changed:
                     kwin_rules.write_text(content, encoding="utf-8")
                     self._last_kwin_content = content
+                if changed or force_reconfigure:
+                    self._reconfigure_kwin()
             except Exception:
                 pass
 
-        def _apply_position(self):
+        def _apply_position(self, force_reconfigure: bool = False):
             g = self._screen_avail()
             if not g:
                 return
@@ -1264,13 +1295,14 @@ def run_gui() -> int:
             w, h = self._panel_dims()
             self.setFixedSize(w, h)
             if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
-                x = max(g.left() + 4, g.right() - w - 8)
-                y = g.top() + 8
-                self._sync_kwin_rule(x, y)
+                # Flush to the far-right bezel of the monitor (4px crisp HUD margin)
+                x = max(g.left() + 4, g.left() + g.width() - w - 4)
+                y = g.top() + 6
+                self._sync_kwin_rule(x, y, lock_pos=True, force_reconfigure=force_reconfigure)
             else:
-                x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.right() - w - 4))
-                y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.bottom() - h - 4))
-                self._sync_kwin_rule(x, y)
+                x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.left() + g.width() - w - 4))
+                y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.top() + g.height() - h - 4))
+                self._sync_kwin_rule(x, y, lock_pos=False, force_reconfigure=force_reconfigure)
             self.move(x, y)
 
         def _snap_right_edge(self):
@@ -1278,24 +1310,36 @@ def run_gui() -> int:
             self.cfg["custom_x"] = None
             self.cfg["custom_y"] = None
             save_cfg(self.cfg)
-            self._apply_position()
+            self._apply_position(force_reconfigure=True)
 
         def _on_screen_changed(self, _rect=None):
-            self._apply_position()
+            self._apply_position(force_reconfigure=True)
 
         def _check_screen_anchor(self):
             g = self._screen_avail()
             if not g:
                 return
             if self._last_screen_geom != g:
-                self._apply_position()
+                self._apply_position(force_reconfigure=True)
             elif self.cfg.get("pinned_right", True):
-                w, _ = self._panel_dims()
-                if abs(self.x() - (g.right() - w - 6)) > 8:
-                    self._apply_position()
+                # Wayland hides global window x() (returns 0); only poll x() drift on X11/XCB
+                plat = QApplication.platformName() or ""
+                if plat != "wayland":
+                    w, _ = self._panel_dims()
+                    if abs(self.x() - (g.left() + g.width() - w - 4)) > 8:
+                        self._apply_position()
 
         def mousePressEvent(self, e):
             if e.button() == Qt.MouseButton.LeftButton:
+                plat = QApplication.platformName() or ""
+                if plat == "wayland" and self.windowHandle() is not None:
+                    # Unlock KWin Force position so the user can drag freely on Wayland;
+                    # clicking ⇥ or double-clicking snaps flush back to the far-right edge!
+                    self.cfg["pinned_right"] = False
+                    save_cfg(self.cfg)
+                    self._sync_kwin_rule(self.x(), self.y(), lock_pos=False, force_reconfigure=True)
+                    self.windowHandle().startSystemMove()
+                    return
                 self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
                 self.grip_lbl.setCursor(Qt.CursorShape.ClosedHandCursor)
 
@@ -1532,10 +1576,9 @@ def run_gui() -> int:
             )
     except Exception:
         pass
-    QTimer.singleShot(350, dock._apply_position)
-    QTimer.singleShot(1500, dock._apply_position)
-    QTimer.singleShot(4500, dock._apply_position)
-    QTimer.singleShot(9000, dock._apply_position)
+    QTimer.singleShot(350, lambda: dock._apply_position(force_reconfigure=True))
+    QTimer.singleShot(1800, dock._apply_position)
+    QTimer.singleShot(5000, dock._apply_position)
     return app.exec()
 
 
