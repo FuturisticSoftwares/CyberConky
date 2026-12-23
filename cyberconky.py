@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -444,12 +444,12 @@ def collect_local_telemetry() -> dict:
             anon_rot = int(ad.get("rotations", 0) or 0)
             rlogs = ad.get("recent_logs")
             if isinstance(rlogs, list) and rlogs:
-                anon_logs = [str(x).strip() for x in rlogs[-3:] if str(x).strip()]
+                anon_logs = [str(x).strip() for x in rlogs[-5:] if str(x).strip()]
             elif ad.get("last_log"):
                 anon_logs = [str(ad.get("last_log")).strip()]
         if not anon_logs and ANON_LOG_PATH.exists():
             lines = [ln.strip() for ln in ANON_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-            anon_logs = lines[-3:]
+            anon_logs = lines[-5:]
     except Exception:
         pass
 
@@ -1000,15 +1000,16 @@ def run_gui() -> int:
             self._drag_pos = None
 
     class ConfigDialog(QDialog):
+        """Ultra-minimal compact CyberConky Theme, Panel, Visibility & Font popover."""
         def __init__(self, cfg: dict, on_apply, parent=None):
             super().__init__(parent)
-            self.setWindowTitle(f"CyberConky v{APP_VERSION} // Theme, Panel & Font Studio")
-            self.resize(430, 410)
+            self.setWindowTitle(f"CyberConky v{APP_VERSION} // Settings")
+            self.resize(336, 226)
             self.setStyleSheet(
-                "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:10px;}"
-                "QComboBox,QSpinBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;border-radius:3px;padding:4px 8px;}"
-                "QCheckBox{color:#dff6ff;font-weight:700;spacing:6px;}"
-                "QCheckBox::indicator{width:13px;height:13px;border:1px solid #38ecff;border-radius:3px;background:#0a1c30;}"
+                "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:9.5px;}"
+                "QComboBox,QSpinBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;border-radius:3px;padding:3px 6px;}"
+                "QCheckBox{color:#dff6ff;font-weight:700;spacing:5px;}"
+                "QCheckBox::indicator{width:12px;height:12px;border:1px solid #38ecff;border-radius:2px;background:#0a1c30;}"
                 "QCheckBox::indicator:checked{background:#6aff9c;border:1px solid #ffffff;}"
                 "QPushButton:hover{border-color:#6aff9c;color:#ffffff;}"
             )
@@ -1019,106 +1020,115 @@ def run_gui() -> int:
             self._font_hex = str(cfg.get("font_color", "#eefbff"))
 
             form = QFormLayout(self)
-            form.setSpacing(7)
-            form.setContentsMargins(12, 12, 12, 12)
+            form.setSpacing(5)
+            form.setContentsMargins(10, 8, 10, 8)
 
-            # 1. Panel Style & Background Color
-            self.bg_box = QComboBox()
-            self.bg_box.addItems(["transparent", "no-bg", "glass", "solid"])
-            cur_bg = cfg.get("bg_mode", "transparent")
-            self.bg_box.setCurrentText(cur_bg if cur_bg in ("transparent", "no-bg", "glass", "solid") else "transparent")
-
-            self.panel_color_btn = QPushButton()
-            self.panel_color_btn.clicked.connect(self._pick_panel_color)
-
-            self.op_slider = QSlider(Qt.Orientation.Horizontal)
-            self.op_slider.setRange(0, 95)
-            self.op_slider.setValue(int(cfg.get("opacity", 32)))
-
-            vis_row = QHBoxLayout()
-            vis_row.setSpacing(10)
-            self.hide_bg_chk = QCheckBox("Hide Background")
-            self.hide_bg_chk.setChecked(bool(cfg.get("hide_background", False)))
-            self.hide_bd_chk = QCheckBox("Hide Borders")
-            self.hide_bd_chk.setChecked(bool(cfg.get("hide_border", False)))
-            vis_row.addWidget(self.hide_bg_chk)
-            vis_row.addWidget(self.hide_bd_chk)
-
-            # 2. HUD Color Theme & Custom Accent Swatches
+            # Row 1: Theme Preset + Border & Accent2 compact color swatches
+            r_theme = QHBoxLayout()
+            r_theme.setSpacing(4)
             self.acc_box = QComboBox()
             acc_items = list(ACCENTS.keys()) + ["custom"]
             self.acc_box.addItems(acc_items)
             cur_acc = cfg.get("accent", "cryo-cyan")
             self.acc_box.setCurrentText(cur_acc if cur_acc in acc_items else "cryo-cyan")
             self.acc_box.currentTextChanged.connect(self._on_accent_preset_changed)
-
-            acc_row = QHBoxLayout()
-            acc_row.setSpacing(6)
-            self.c1_btn = QPushButton()
+            self.c1_btn = QPushButton("C1")
+            self.c1_btn.setFixedWidth(44)
+            self.c1_btn.setToolTip("Pick Border / Primary Color")
             self.c1_btn.clicked.connect(self._pick_c1)
-            self.c2_btn = QPushButton()
+            self.c2_btn = QPushButton("C2")
+            self.c2_btn.setFixedWidth(44)
+            self.c2_btn.setToolTip("Pick Secondary / Accent Color")
             self.c2_btn.clicked.connect(self._pick_c2)
-            acc_row.addWidget(self.c1_btn, 1)
-            acc_row.addWidget(self.c2_btn, 1)
+            r_theme.addWidget(self.acc_box, 1)
+            r_theme.addWidget(self.c1_btn)
+            r_theme.addWidget(self.c2_btn)
 
-            # 3. Font Color, Font Family & Font Size
-            self.font_preset_box = QComboBox()
-            fp_items = list(FONT_COLOR_PRESETS.keys())
-            self.font_preset_box.addItems(fp_items)
-            cur_fp = cfg.get("font_color_preset", "ice-white")
-            self.font_preset_box.setCurrentText(cur_fp if cur_fp in fp_items else "ice-white")
-            self.font_preset_box.currentTextChanged.connect(self._on_font_preset_changed)
+            # Row 2: Panel Style + Fill Swatch + Opacity Slider
+            r_panel = QHBoxLayout()
+            r_panel.setSpacing(4)
+            self.bg_box = QComboBox()
+            self.bg_box.addItems(["transparent", "no-bg", "glass", "solid"])
+            cur_bg = cfg.get("bg_mode", "transparent")
+            self.bg_box.setCurrentText(cur_bg if cur_bg in ("transparent", "no-bg", "glass", "solid") else "transparent")
+            self.panel_color_btn = QPushButton("BG")
+            self.panel_color_btn.setFixedWidth(44)
+            self.panel_color_btn.setToolTip("Pick Panel Fill Color")
+            self.panel_color_btn.clicked.connect(self._pick_panel_color)
+            self.op_slider = QSlider(Qt.Orientation.Horizontal)
+            self.op_slider.setRange(0, 95)
+            self.op_slider.setValue(int(cfg.get("opacity", 32)))
+            r_panel.addWidget(self.bg_box)
+            r_panel.addWidget(self.panel_color_btn)
+            r_panel.addWidget(self.op_slider, 1)
 
-            self.font_color_btn = QPushButton()
-            self.font_color_btn.clicked.connect(self._pick_font_color)
-
-            font_row = QHBoxLayout()
-            font_row.setSpacing(6)
+            # Row 3: Font Family + Size (8-20px) + Font Color Swatch
+            r_font = QHBoxLayout()
+            r_font.setSpacing(4)
             self.font_fam_box = QComboBox()
             self.font_fam_box.addItems(FONT_FAMILIES)
             cur_fam = cfg.get("font_family", "JetBrains Mono")
             self.font_fam_box.setCurrentText(cur_fam if cur_fam in FONT_FAMILIES else "JetBrains Mono")
             self.font_size_spin = QSpinBox()
             self.font_size_spin.setRange(8, 20)
-            self.font_size_spin.setSuffix(" px")
+            self.font_size_spin.setSuffix("px")
             self.font_size_spin.setValue(max(8, min(20, int(cfg.get("font_size", 9)))))
-            font_row.addWidget(self.font_fam_box, 2)
-            font_row.addWidget(self.font_size_spin, 1)
+            self.font_color_btn = QPushButton("TXT")
+            self.font_color_btn.setFixedWidth(44)
+            self.font_color_btn.setToolTip("Pick Text Font Color")
+            self.font_color_btn.clicked.connect(self._pick_font_color)
+            self.font_preset_box = QComboBox()
+            self.font_preset_box.addItems(list(FONT_COLOR_PRESETS.keys()))
+            cur_fp = cfg.get("font_color_preset", "ice-white")
+            self.font_preset_box.setCurrentText(cur_fp if cur_fp in FONT_COLOR_PRESETS else "ice-white")
+            self.font_preset_box.currentTextChanged.connect(self._on_font_preset_changed)
+            r_font.addWidget(self.font_fam_box, 1)
+            r_font.addWidget(self.font_size_spin)
+            r_font.addWidget(self.font_color_btn)
 
-            # 4. SmartWatch Clock Template & Theme
+            # Row 4: Clock Face + Font Color Preset
+            r_clk = QHBoxLayout()
+            r_clk.setSpacing(4)
             self.clk_box = QComboBox()
             self.clk_box.addItems(CLOCK_TEMPLATES)
             cur_cm = cfg.get("clock_mode", "smartwatch-ring")
             self.clk_box.setCurrentText(cur_cm if cur_cm in CLOCK_TEMPLATES else "smartwatch-ring")
-
             self.clk_theme_box = QComboBox()
             clk_items = list(ACCENTS.keys()) + ["custom"]
             self.clk_theme_box.addItems(clk_items)
             cur_ct = cfg.get("clock_theme", cfg.get("accent", "cryo-cyan"))
             self.clk_theme_box.setCurrentText(cur_ct if cur_ct in clk_items else "cryo-cyan")
+            r_clk.addWidget(self.clk_box, 1)
+            r_clk.addWidget(self.font_preset_box, 1)
 
-            form.addRow("Panel Style:", self.bg_box)
-            form.addRow("Panel Color:", self.panel_color_btn)
-            form.addRow("Panel Opacity:", self.op_slider)
-            form.addRow("HUD Visibility:", vis_row)
-            form.addRow("Theme Accent:", self.acc_box)
-            form.addRow("Custom Colors:", acc_row)
-            form.addRow("Font Theme:", self.font_preset_box)
-            form.addRow("Font Color:", self.font_color_btn)
-            form.addRow("Font / Size:", font_row)
-            form.addRow("Clock Face:", self.clk_box)
-            form.addRow("Clock Theme:", self.clk_theme_box)
+            # Row 5: Minimal Visibility Toggles
+            r_vis = QHBoxLayout()
+            r_vis.setSpacing(10)
+            self.hide_bg_chk = QCheckBox("Hide BG")
+            self.hide_bg_chk.setChecked(bool(cfg.get("hide_background", False)))
+            self.hide_bd_chk = QCheckBox("Hide Borders")
+            self.hide_bd_chk.setChecked(bool(cfg.get("hide_border", False)))
+            r_vis.addWidget(self.hide_bg_chk)
+            r_vis.addWidget(self.hide_bd_chk)
+            r_vis.addStretch(1)
+
+            form.addRow("Theme:", r_theme)
+            form.addRow("Panel:", r_panel)
+            form.addRow("Font:", r_font)
+            form.addRow("Clock/Txt:", r_clk)
+            form.addRow("Minimal:", r_vis)
 
             self._refresh_swatches()
 
+            # Row 6: Compact Action Bar
             btn_row = QHBoxLayout()
-            btn_row.setSpacing(6)
-            prev_btn = QPushButton("LIVE PREVIEW")
+            btn_row.setSpacing(5)
+            prev_btn = QPushButton("PREVIEW")
             prev_btn.clicked.connect(lambda: self._on_apply(self._collect()))
             reset_btn = QPushButton("RESET")
             reset_btn.clicked.connect(self._reset_defaults)
-            save_btn = QPushButton("APPLY & SAVE")
-            save_btn.setStyleSheet("background:#0d3b4c;color:#6aff9c;border:1px solid #6aff9c;font-weight:700;padding:5px 10px;")
+            save_btn = QPushButton("SAVE")
+            save_btn.setStyleSheet("background:#0d3b4c;color:#6aff9c;border:1px solid #6aff9c;font-weight:700;padding:3px 10px;")
             save_btn.clicked.connect(lambda: (self._on_apply(self._collect()), self.accept()))
             btn_row.addWidget(prev_btn)
             btn_row.addWidget(reset_btn)
@@ -1129,23 +1139,18 @@ def run_gui() -> int:
             qc = QColor(hex_col)
             lum = 0.299 * qc.red() + 0.587 * qc.green() + 0.114 * qc.blue()
             fg = "#040a14" if lum > 145 else "#eefbff"
-            return f"background:{hex_col};color:{fg};border:1px solid #38ecff;font-weight:700;padding:4px 8px;"
+            return f"background:{hex_col};color:{fg};border:1px solid #38ecff;font-weight:700;padding:2px 4px;"
 
         def _refresh_swatches(self):
-            self.panel_color_btn.setText(f"Panel Tint: {self._panel_hex.upper()}")
             self.panel_color_btn.setStyleSheet(self._swatch_css(self._panel_hex))
-            self.c1_btn.setText(f"Border: {self._c1.upper()}")
             self.c1_btn.setStyleSheet(self._swatch_css(self._c1))
-            self.c2_btn.setText(f"Accent2: {self._c2.upper()}")
             self.c2_btn.setStyleSheet(self._swatch_css(self._c2))
-            self.font_color_btn.setText(f"Font Color: {self._font_hex.upper()}")
             self.font_color_btn.setStyleSheet(self._swatch_css(self._font_hex))
 
         def _on_accent_preset_changed(self, name: str):
             if name in ACCENTS:
                 self._c1, self._c2 = ACCENTS[name]
-                if self.clk_theme_box.currentText() != "custom":
-                    self.clk_theme_box.setCurrentText(name)
+                self.clk_theme_box.setCurrentText(name)
                 if self.font_preset_box.currentText() == "match-theme":
                     self._font_hex = self._c1
                 self._refresh_swatches()
@@ -1159,13 +1164,13 @@ def run_gui() -> int:
             self._refresh_swatches()
 
         def _pick_panel_color(self):
-            col = QColorDialog.getColor(QColor(self._panel_hex), self, "Pick CyberConky Panel Background Color")
+            col = QColorDialog.getColor(QColor(self._panel_hex), self, "Panel Color")
             if col.isValid():
                 self._panel_hex = col.name()
                 self._refresh_swatches()
 
         def _pick_c1(self):
-            col = QColorDialog.getColor(QColor(self._c1), self, "Pick Primary HUD Theme / Border Color")
+            col = QColorDialog.getColor(QColor(self._c1), self, "Border / Accent Color")
             if col.isValid():
                 self._c1 = col.name()
                 self.acc_box.setCurrentText("custom")
@@ -1173,7 +1178,7 @@ def run_gui() -> int:
                 self._refresh_swatches()
 
         def _pick_c2(self):
-            col = QColorDialog.getColor(QColor(self._c2), self, "Pick Secondary Accent / Progress Bar Color")
+            col = QColorDialog.getColor(QColor(self._c2), self, "Secondary Accent Color")
             if col.isValid():
                 self._c2 = col.name()
                 self.acc_box.setCurrentText("custom")
@@ -1181,7 +1186,7 @@ def run_gui() -> int:
                 self._refresh_swatches()
 
         def _pick_font_color(self):
-            col = QColorDialog.getColor(QColor(self._font_hex), self, "Pick CyberConky Text Font Color")
+            col = QColorDialog.getColor(QColor(self._font_hex), self, "Font Color")
             if col.isValid():
                 self._font_hex = col.name()
                 self.font_preset_box.setCurrentText("custom")
@@ -1555,8 +1560,12 @@ def run_gui() -> int:
                 pass
             return False
 
-        def _sync_kwin_rule(self, x: int, y: int, lock_pos: bool = True, force_reconfigure: bool = False):
-            """Keep ~/.config/kwinrulesrc synced so kwin_wayland pins CyberConky flush to the far-right edge!"""
+        def _sync_kwin_rule(self, x: int, y: int, rule_mode: int = 3, force_reconfigure: bool = False):
+            """
+            Snap CyberConky flush right on Wayland & X11 AND keep it 100% DRAGGABLE anywhere!
+            rule_mode=2 (Force) snaps live immediately -> auto-relaxes 450ms later to rule_mode=3
+            (Apply Initially), so the user can drag CyberConky freely anywhere with 0ms lag!
+            """
             if not sys.platform.startswith("linux"):
                 return
             try:
@@ -1565,9 +1574,7 @@ def run_gui() -> int:
                     return
                 kwin_rules = Path.home() / ".config" / "kwinrulesrc"
                 kwin_rules.parent.mkdir(parents=True, exist_ok=True)
-                # positionrule=2 (Force) guarantees kwin_wayland snaps CyberConky flush to the right monitor edge
-                # at startup, on resolution changes, and on collapse/expand! Relaxed cleanly if user drags it.
-                pos_lines = f"position={x},{y}\npositionrule=2\n" if lock_pos else ""
+                pos_lines = f"position={x},{y}\npositionrule={int(rule_mode)}\n" if rule_mode in (2, 3) else ""
                 content = (
                     "[1]\n"
                     "Description=CyberConky Right-Edge Transparent HUD\n"
@@ -1596,6 +1603,9 @@ def run_gui() -> int:
                     self._last_kwin_content = content
                 if changed or force_reconfigure:
                     self._reconfigure_kwin()
+                if rule_mode == 2:
+                    # Relax Force -> Apply Initially (3) right after KWin finishes snapping so dragging works immediately!
+                    QTimer.singleShot(450, lambda rx=x, ry=y: self._sync_kwin_rule(rx, ry, rule_mode=3, force_reconfigure=True))
             except Exception:
                 pass
 
@@ -1607,14 +1617,14 @@ def run_gui() -> int:
             w, h = self._panel_dims()
             self.setFixedSize(w, h)
             if self.cfg.get("pinned_right", True) or self.cfg.get("custom_x") is None:
-                # Flush to the far-right bezel of the monitor (4px crisp HUD margin)
                 x = max(g.left() + 4, g.left() + g.width() - w - 4)
                 y = g.top() + 6
-                self._sync_kwin_rule(x, y, lock_pos=True, force_reconfigure=force_reconfigure)
+                rm = 2 if force_reconfigure else 3
+                self._sync_kwin_rule(x, y, rule_mode=rm, force_reconfigure=force_reconfigure)
             else:
                 x = max(g.left() + 4, min(int(self.cfg["custom_x"]), g.left() + g.width() - w - 4))
                 y = max(g.top() + 4, min(int(self.cfg["custom_y"]), g.top() + g.height() - h - 4))
-                self._sync_kwin_rule(x, y, lock_pos=False, force_reconfigure=force_reconfigure)
+                self._sync_kwin_rule(x, y, rule_mode=0, force_reconfigure=force_reconfigure)
             self.move(x, y)
 
         def _snap_right_edge(self):
@@ -1634,7 +1644,6 @@ def run_gui() -> int:
             if self._last_screen_geom != g:
                 self._apply_position(force_reconfigure=True)
             elif self.cfg.get("pinned_right", True):
-                # Wayland hides global window x() (returns 0); only poll x() drift on X11/XCB
                 plat = QApplication.platformName() or ""
                 if plat != "wayland":
                     w, _ = self._panel_dims()
@@ -1645,11 +1654,9 @@ def run_gui() -> int:
             if e.button() == Qt.MouseButton.LeftButton:
                 plat = QApplication.platformName() or ""
                 if plat == "wayland" and self.windowHandle() is not None:
-                    # Unlock KWin Force position so the user can drag freely on Wayland;
-                    # clicking ⇥ or double-clicking snaps flush back to the far-right edge!
+                    # Because kwinrulesrc auto-relaxed to Apply Initially (3), startSystemMove drags INSTANTLY!
                     self.cfg["pinned_right"] = False
                     save_cfg(self.cfg)
-                    self._sync_kwin_rule(self.x(), self.y(), lock_pos=False, force_reconfigure=True)
                     self.windowHandle().startSystemMove()
                     return
                 self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -1937,22 +1944,24 @@ def run_gui() -> int:
                     for ln in lines_list if str(ln).strip()
                 )
 
-            # [01] CYBER // ANONYMOUS MODE — Full Real-Time State, Multi-ID, Relay & Live Logs
+            # [01] CYBER // ANONYMOUS MODE — Full Terminal Telemetry & Real-Time Activity Logs!
             anon_rows = kv_rows([
                 ("STATE",  f"{anon_dot} {t.get('anon_mode', 'STANDBY // DIRECT')}", anon_col),
-                ("EXIT",   f"{live_ip}{tor_tag}", c1),
-                ("LOC",    f"{live_geo} ({live_isp[:16]})"),
-                ("SLOT",   f"{t.get('anon_slot_label', 'ID-01')} • {t.get('anon_policy', 'SOCIAL')}"),
+                ("EXIT",   f"{live_ip}{tor_tag} [{t.get('anon_cc_pref', 'AUTO')}]", c1),
+                ("LOC",    f"{live_geo} | {live_isp[:16]}"),
+                ("SLOT",   f"{t.get('anon_slot_label', 'ID-01')} | {t.get('anon_policy', 'SOCIAL')}"),
                 ("SHIELD", f"IPv6:{'DROP' if anon_on else 'STD'} | DNS:{t.get('anon_dns', 'DHCP')} | UDP:{t.get('anon_webrtc', 'STD')}"),
                 ("RELAY",  str(t.get("anon_relay", "TOR-ONLY"))[:38]),
-                ("ID/FP",  f"{t.get('anon_persona', 'DIRECT')} | FP:{t.get('anon_fp', 'NATIVE')[:10]} | ROT:{t.get('anon_rot', 0)}"),
+                ("ID/FP",  f"{t.get('anon_persona', 'DIRECT')} @ {t.get('anon_host', t['host'])[:16]} | FP:{t.get('anon_fp', 'NATIVE')[:10]} | ROT:{t.get('anon_rot', 0)}"),
             ])
             log_box = (
                 f"<div style='margin-top:2px;padding:2px 4px;border-top:{div_bd};'>"
+                f"<p style='margin:0 0 1px 0;color:{c2};font-weight:700;font-size:{max(8, fs - 1)}px;'>"
+                f"TERMINAL LOGS (LIVE):</p>"
                 + "".join(
                     f"<p style='margin:0;color:{c1};font-size:{max(8, fs - 1)}px;'>"
-                    f"{chevrons} {html.escape(ln[:48])}</p>"
-                    for ln in anon_logs[-3:]
+                    f"{chevrons} {html.escape(ln[:52])}</p>"
+                    for ln in anon_logs[-5:]
                 )
                 + "</div>"
             )
