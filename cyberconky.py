@@ -46,10 +46,11 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
+ANON_LOG_PATH = Path("/run/cyber-anonymous/activity.log")
 LOG_PATH = Path.home() / ".cache" / "cyberconky.log"
 PID_PATH = Path.home() / ".cache" / "cyberconky.pid"
 
@@ -83,6 +84,8 @@ CLOCK_TEMPLATES = [
 
 DEFAULT_CFG = {
     "bg_mode": "transparent",        # transparent | no-bg | glass | solid
+    "hide_background": False,        # Hide outer & card background fills completely (pure floating HUD)
+    "hide_border": False,            # Hide outer & card border lines completely (frameless HUD)
     "accent": "cryo-cyan",           # preset key OR "custom"
     "custom_accent": "#38ecff",      # custom primary HUD accent / border / header color
     "custom_accent2": "#6aff9c",     # custom secondary accent / progress bar color
@@ -90,7 +93,7 @@ DEFAULT_CFG = {
     "font_color_preset": "ice-white", # preset key OR "match-theme" OR "custom"
     "font_color": "#eefbff",         # custom/active body text font color
     "font_family": "JetBrains Mono", # JetBrains Mono | Fira Code | DejaVu Sans Mono | Ubuntu Mono | Monospace
-    "font_size": 9,                  # 8..12 px
+    "font_size": 9,                  # 8..20 px (auto-expands panel width & height!)
     "user_custom_theme": False,      # Preserves user's Settings panel Theme/Font choices across reboots!
     "clock_mode": "smartwatch-ring",
     "clock_theme": "cryo-cyan",      # Independent or synced clock face color preset
@@ -387,37 +390,66 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
-    # Top 3 live processes
+    # Top 4 live processes (cleanly sorted by CPU%)
     top_procs = []
     ps_out = cmd_out(["ps", "-eo", "comm,%cpu,%mem", "--sort=-%cpu"])
-    for ln in ps_out.splitlines()[1:4]:
+    for ln in ps_out.splitlines()[1:5]:
         cols = ln.split()
         if len(cols) >= 3:
-            top_procs.append(f"{cols[0][:12]:<12} {cols[1]:>4}%C {cols[2]:>4}%M")
+            top_procs.append(f"{cols[0][:14]:<14} {cols[1]:>5}%C {cols[2]:>5}%M")
     top_proc_txt = "\n".join(top_procs) if top_procs else "idle"
 
     # Meshtastic / MeshCore / GPS USB Serial Detection
     mesh_devs = [str(p) for p in Path("/dev").glob("ttyUSB*")] + [str(p) for p in Path("/dev").glob("ttyACM*")]
     mesh_status = f"LINKED ({', '.join(Path(m).name for m in mesh_devs[:2])})" if mesh_devs else "LISTENING (0 USB)"
 
-    # Live CYBER // ANONYMOUS MODE real-time state (reads /run/cyber-anonymous/state.json directly!)
+    # Live CYBER // ANONYMOUS MODE real-time state, relay & live activity logs
     anon_active = False
-    anon_mode = "STANDBY (DIRECT)"
+    anon_mode = "STANDBY // DIRECT NETWORK"
+    anon_is_tor = False
     anon_ipv4 = ""
     anon_ipv6 = "DIRECT"
     anon_country = ""
+    anon_isp = ""
+    anon_cc_pref = "AUTO"
+    anon_slot_label = "ID-01"
+    anon_policy = "SOCIAL"
+    anon_relay = "TOR-ONLY"
+    anon_dns = "SYSTEM DNS"
+    anon_webrtc = "STANDARD"
+    anon_host = socket.gethostname()
     anon_persona = "DIRECT-HOST"
+    anon_fp = "NATIVE"
     anon_rot = 0
+    anon_logs = []
     try:
         if ANON_STATE_PATH.exists():
             ad = json.loads(ANON_STATE_PATH.read_text(encoding="utf-8"))
             anon_active = bool(ad.get("active", False))
-            anon_mode = "ACTIVE [TOR EXIT]" if anon_active else "STANDBY (DIRECT)"
+            anon_mode = str(ad.get("mode") or ("ACTIVE // TOR SHIELD" if anon_active else "STANDBY // DIRECT"))
+            anon_is_tor = bool(ad.get("is_tor", False))
             anon_ipv4 = str(ad.get("ipv4", "") or "")
             anon_ipv6 = "SHIELDED (DROP)" if anon_active else str(ad.get("ipv6", "DIRECT"))[:18]
             anon_country = str(ad.get("country", "") or "")
+            anon_isp = str(ad.get("isp", "") or "")
+            anon_cc_pref = str(ad.get("exit_country_pref", "AUTO") or "AUTO").upper()
+            anon_slot_label = str(ad.get("identity_label", f"ID-0{ad.get('identity_slot', 1)}") or "ID-01")
+            anon_policy = str(ad.get("policy", "social") or "social").upper()
+            anon_relay = str(ad.get("relay_chain", "TOR-ONLY" if anon_active else "OFF") or "TOR-ONLY")
+            anon_dns = "127.0.0.1:5353" if anon_active else "SYSTEM DHCP"
+            anon_webrtc = "DROP" if anon_active else "STD"
+            anon_host = str(ad.get("hostname", socket.gethostname()) or socket.gethostname())
             anon_persona = str(ad.get("persona", "DIRECT-HOST") or "DIRECT-HOST")
+            anon_fp = str(ad.get("fingerprint_hash", "NATIVE") or "NATIVE")
             anon_rot = int(ad.get("rotations", 0) or 0)
+            rlogs = ad.get("recent_logs")
+            if isinstance(rlogs, list) and rlogs:
+                anon_logs = [str(x).strip() for x in rlogs[-3:] if str(x).strip()]
+            elif ad.get("last_log"):
+                anon_logs = [str(ad.get("last_log")).strip()]
+        if not anon_logs and ANON_LOG_PATH.exists():
+            lines = [ln.strip() for ln in ANON_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            anon_logs = lines[-3:]
     except Exception:
         pass
 
@@ -451,11 +483,22 @@ def collect_local_telemetry() -> dict:
         "ollama_up": "LOCAL :11434" if ":11434 " in ports else "READY",
         "anon_active": anon_active,
         "anon_mode": anon_mode,
+        "anon_is_tor": anon_is_tor,
         "anon_ipv4": anon_ipv4,
         "anon_ipv6": anon_ipv6,
         "anon_country": anon_country,
+        "anon_isp": anon_isp,
+        "anon_cc_pref": anon_cc_pref,
+        "anon_slot_label": anon_slot_label,
+        "anon_policy": anon_policy,
+        "anon_relay": anon_relay,
+        "anon_dns": anon_dns,
+        "anon_webrtc": anon_webrtc,
+        "anon_host": anon_host,
         "anon_persona": anon_persona,
+        "anon_fp": anon_fp,
         "anon_rot": anon_rot,
+        "anon_logs": anon_logs,
     }
 
 
@@ -513,6 +556,7 @@ def run_gui() -> int:
     from PyQt6.QtGui import QColor, QFont, QPainter, QPen
     from PyQt6.QtWidgets import (
         QApplication,
+        QCheckBox,
         QColorDialog,
         QComboBox,
         QDialog,
@@ -522,6 +566,7 @@ def run_gui() -> int:
         QLabel,
         QProgressBar,
         QPushButton,
+        QScrollArea,
         QSlider,
         QSpinBox,
         QVBoxLayout,
@@ -958,10 +1003,13 @@ def run_gui() -> int:
         def __init__(self, cfg: dict, on_apply, parent=None):
             super().__init__(parent)
             self.setWindowTitle(f"CyberConky v{APP_VERSION} // Theme, Panel & Font Studio")
-            self.resize(410, 355)
+            self.resize(430, 410)
             self.setStyleSheet(
                 "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:10px;}"
                 "QComboBox,QSpinBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;border-radius:3px;padding:4px 8px;}"
+                "QCheckBox{color:#dff6ff;font-weight:700;spacing:6px;}"
+                "QCheckBox::indicator{width:13px;height:13px;border:1px solid #38ecff;border-radius:3px;background:#0a1c30;}"
+                "QCheckBox::indicator:checked{background:#6aff9c;border:1px solid #ffffff;}"
                 "QPushButton:hover{border-color:#6aff9c;color:#ffffff;}"
             )
             self._on_apply = on_apply
@@ -986,6 +1034,15 @@ def run_gui() -> int:
             self.op_slider = QSlider(Qt.Orientation.Horizontal)
             self.op_slider.setRange(0, 95)
             self.op_slider.setValue(int(cfg.get("opacity", 32)))
+
+            vis_row = QHBoxLayout()
+            vis_row.setSpacing(10)
+            self.hide_bg_chk = QCheckBox("Hide Background")
+            self.hide_bg_chk.setChecked(bool(cfg.get("hide_background", False)))
+            self.hide_bd_chk = QCheckBox("Hide Borders")
+            self.hide_bd_chk.setChecked(bool(cfg.get("hide_border", False)))
+            vis_row.addWidget(self.hide_bg_chk)
+            vis_row.addWidget(self.hide_bd_chk)
 
             # 2. HUD Color Theme & Custom Accent Swatches
             self.acc_box = QComboBox()
@@ -1022,9 +1079,9 @@ def run_gui() -> int:
             cur_fam = cfg.get("font_family", "JetBrains Mono")
             self.font_fam_box.setCurrentText(cur_fam if cur_fam in FONT_FAMILIES else "JetBrains Mono")
             self.font_size_spin = QSpinBox()
-            self.font_size_spin.setRange(8, 12)
+            self.font_size_spin.setRange(8, 20)
             self.font_size_spin.setSuffix(" px")
-            self.font_size_spin.setValue(max(8, min(12, int(cfg.get("font_size", 9)))))
+            self.font_size_spin.setValue(max(8, min(20, int(cfg.get("font_size", 9)))))
             font_row.addWidget(self.font_fam_box, 2)
             font_row.addWidget(self.font_size_spin, 1)
 
@@ -1043,6 +1100,7 @@ def run_gui() -> int:
             form.addRow("Panel Style:", self.bg_box)
             form.addRow("Panel Color:", self.panel_color_btn)
             form.addRow("Panel Opacity:", self.op_slider)
+            form.addRow("HUD Visibility:", vis_row)
             form.addRow("Theme Accent:", self.acc_box)
             form.addRow("Custom Colors:", acc_row)
             form.addRow("Font Theme:", self.font_preset_box)
@@ -1131,6 +1189,8 @@ def run_gui() -> int:
 
         def _reset_defaults(self):
             self.bg_box.setCurrentText("transparent")
+            self.hide_bg_chk.setChecked(False)
+            self.hide_bd_chk.setChecked(False)
             self.acc_box.setCurrentText("cryo-cyan")
             self.clk_box.setCurrentText("smartwatch-ring")
             self.clk_theme_box.setCurrentText("cryo-cyan")
@@ -1149,6 +1209,8 @@ def run_gui() -> int:
         def _collect(self) -> dict:
             return {
                 "bg_mode": self.bg_box.currentText(),
+                "hide_background": bool(self.hide_bg_chk.isChecked()),
+                "hide_border": bool(self.hide_bd_chk.isChecked()),
                 "accent": self.acc_box.currentText(),
                 "custom_accent": self._c1,
                 "custom_accent2": self._c2,
@@ -1168,19 +1230,21 @@ def run_gui() -> int:
         market_ready = pyqtSignal(dict)
 
     class HudPanelFrame(QFrame):
-        """Explicit QPainter glass HUD panel with customizable Panel Tint Color & Border Accent."""
+        """Explicit QPainter glass HUD panel supporting Hide Background & Hide Borders toggles."""
         def __init__(self):
             super().__init__()
             self._c1 = QColor("#38ecff")
             self._c2 = QColor("#6aff9c")
             self._bg = QColor("#040a14")
             self._bg_alpha = 132
+            self._hide_border = False
 
-        def set_hud_palette(self, c1_hex: str, c2_hex: str, bg_alpha: int, panel_hex: str = "#040a14"):
+        def set_hud_palette(self, c1_hex: str, c2_hex: str, bg_alpha: int, panel_hex: str = "#040a14", hide_border: bool = False):
             self._c1 = QColor(c1_hex)
             self._c2 = QColor(c2_hex)
             self._bg = QColor(panel_hex) if QColor(panel_hex).isValid() else QColor("#040a14")
             self._bg_alpha = max(0, min(245, int(bg_alpha)))
+            self._hide_border = bool(hide_border)
             self.update()
 
         def paintEvent(self, evt):
@@ -1192,13 +1256,17 @@ def run_gui() -> int:
                     p.setBrush(QColor(self._bg.red(), self._bg.green(), self._bg.blue(), self._bg_alpha))
                 else:
                     p.setBrush(Qt.BrushStyle.NoBrush)
-                border_alpha = 195 if self._bg_alpha > 0 else 145
-                p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), border_alpha), 1.5))
-                p.drawRoundedRect(r, 6.0, 6.0)
-                # Crisp left neon accent bar
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(self._c2)
-                p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
+                if self._hide_border:
+                    p.setPen(Qt.PenStyle.NoPen)
+                else:
+                    border_alpha = 195 if self._bg_alpha > 0 else 145
+                    p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), border_alpha), 1.5))
+                if self._bg_alpha > 0 or not self._hide_border:
+                    p.drawRoundedRect(r, 6.0, 6.0)
+                if not self._hide_border:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(self._c2)
+                    p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
             except Exception:
                 pass
             finally:
@@ -1220,6 +1288,7 @@ def run_gui() -> int:
             self._drag_pos = None
             self._last_screen_geom = None
             self._last_kwin_content = None
+            self._anim_frame = 0
             self.local_data = {
                 "host": socket.gethostname(), "kernel": platform.release().split("+")[0],
                 "uptime": "...", "cpu_model": "...", "gpu_model": "...", "load_txt": "...",
@@ -1266,7 +1335,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.8")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.9")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
@@ -1337,15 +1406,23 @@ def run_gui() -> int:
             bv.addWidget(self.cpu_bar)
             bv.addWidget(self.mem_bar)
 
+            self.info_scroll = QScrollArea()
+            self.info_scroll.setWidgetResizable(True)
+            self.info_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self.info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.info_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.info_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }")
+            self.info_scroll.viewport().setStyleSheet("background: transparent;")
+
             self.info_lbl = QLabel("Collecting real system telemetry...")
             self.info_lbl.setTextFormat(Qt.TextFormat.RichText)
             self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
             self.info_lbl.setWordWrap(True)
-            self.info_lbl.setContentsMargins(2, 2, 2, 0)
+            self.info_lbl.setContentsMargins(2, 1, 2, 0)
             self.info_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            # Top-aligned directly beneath CPU/RAM progress bars (NO vertical-center gap!)
-            bv.addWidget(self.info_lbl, 0, Qt.AlignmentFlag.AlignTop)
-            bv.addStretch(1)
+            self.info_scroll.setWidget(self.info_lbl)
+            # Top-aligned directly beneath CPU/RAM bars (auto-expands to full content height; scrolls only if > screen height!)
+            bv.addWidget(self.info_scroll, 1)
 
             pv.addWidget(self.body_widget, 1)
             outer.addWidget(self.panel)
@@ -1436,20 +1513,23 @@ def run_gui() -> int:
 
         def _panel_dims(self):
             g = self._screen_avail()
-            max_h = (g.height() - 16) if g else 760
+            scr_w = g.width() if g else 1920
+            max_h = (g.height() - 10) if g else 980
             if self.cfg.get("collapsed"):
                 return 202, 30
-            w = 326
-            text_w = w - 26
+            # Auto-expand panel width & height dynamically based on active font size (8..20 px) & displayed details!
+            fs = max(8, min(20, int(self.cfg.get("font_size", 9))))
+            max_w = max(360, int(scr_w * 0.48))
+            w = min(max_w, max(344, int(344 + (fs - 9) * 28)))
+            text_w = w - 28
             self.info_lbl.setFixedWidth(text_w)
             lbl_h = self.info_lbl.heightForWidth(text_w)
-            if lbl_h < 180:
+            if lbl_h < 220:
                 lbl_h = self.info_lbl.sizeHint().height()
             clk_h = self.watch_clock.height() or (78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114)
-            # header(22) + clock(clk_h) + 2 bars(26) + layouts/margins(34) + exact wrapped RichText height + 10px bottom breathing room
-            exact_h = 22 + clk_h + 26 + 34 + lbl_h + 10
-            target_h = min(max_h, max(440, exact_h))
-            return w, int(target_h)
+            exact_h = 24 + clk_h + 26 + 32 + lbl_h + 12
+            target_h = min(max_h, max(480, exact_h))
+            return int(w), int(target_h)
 
         def _reconfigure_kwin(self):
             """Ask KWin (Wayland/X11) to apply updated kwinrulesrc immediately."""
@@ -1631,16 +1711,18 @@ def run_gui() -> int:
         def _apply_style(self):
             c1, c2, cc1, cc2, font_col, panel_hex = self._resolve_colors()
             bg_mode = self.cfg.get("bg_mode", "transparent")
+            hide_bg = bool(self.cfg.get("hide_background", False)) or (bg_mode == "no-bg")
+            hide_bd = bool(self.cfg.get("hide_border", False))
             alpha = int((int(self.cfg.get("opacity", 32)) / 100.0) * 255)
-            if bg_mode == "solid":
-                bg_alpha = 240
-            elif bg_mode == "no-bg":
+            if hide_bg:
                 bg_alpha = 0
+            elif bg_mode == "solid":
+                bg_alpha = 240
             elif bg_mode == "glass":
                 bg_alpha = max(85, alpha)
             else:
                 bg_alpha = max(85, min(175, alpha + 38))
-            self.panel.set_hud_palette(c1, c2, bg_alpha, panel_hex)
+            self.panel.set_hud_palette(c1, c2, bg_alpha, panel_hex, hide_border=hide_bd)
 
             cm = self.cfg.get("clock_mode", "smartwatch-ring")
             if cm not in CLOCK_TEMPLATES:
@@ -1648,34 +1730,40 @@ def run_gui() -> int:
             self.watch_clock.set_style(cc1, cc2, cm)
 
             ff = str(self.cfg.get("font_family", "JetBrains Mono"))
-            fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
+            fs = max(8, min(20, int(self.cfg.get("font_size", 9))))
+            btn_bg = "rgba(5, 15, 28, 95)" if hide_bg else "rgba(5, 15, 28, 185)"
+            btn_bd = "none" if hide_bd else f"1px solid {c1}"
+            bar_bd = "none" if hide_bd else f"1px solid {c1}"
 
             self.setStyleSheet(f"""
                 QFrame#hudPanel {{ background: transparent; border: none; }}
                 QLabel {{ color: {font_col}; font-family: '{ff}', 'JetBrains Mono', monospace; font-size: {fs}px; background: transparent; }}
                 QPushButton {{
-                    background: rgba(5, 15, 28, 185); color: {c1};
-                    border: 1px solid {c1}; border-radius: 3px;
+                    background: {btn_bg}; color: {c1};
+                    border: {btn_bd}; border-radius: 3px;
                     font-family: '{ff}', 'JetBrains Mono', monospace; font-size: 9px; font-weight: 700; padding: 0px;
                 }}
-                QPushButton:hover {{ color: #ffffff; border-color: {c2}; background: rgba(12, 34, 56, 225); }}
+                QPushButton:hover {{ color: #ffffff; border: 1px solid {c2}; background: rgba(12, 34, 56, 225); }}
                 QProgressBar {{
-                    background: rgba(6, 18, 32, 155); border: 1px solid {c1};
+                    background: rgba(6, 18, 32, 130); border: {bar_bd};
                     border-radius: 3px; text-align: center; color: {font_col};
-                    font-family: '{ff}', 'JetBrains Mono', monospace; height: 11px; font-size: 8px; font-weight: 700;
+                    font-family: '{ff}', 'JetBrains Mono', monospace; height: 12px; font-size: 8px; font-weight: 700;
                 }}
                 QProgressBar::chunk {{ background: {c2}; }}
+                QScrollBar:vertical {{ width: 5px; background: transparent; }}
+                QScrollBar::handle:vertical {{ background: {c1}; border-radius: 2px; min-height: 20px; }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
             """)
             self.grip_lbl.setStyleSheet(
                 f"color: {c1}; font-family: '{ff}', monospace; font-size: 9px; font-weight: 700; letter-spacing: 0.4px;"
             )
             self._render_info()
-            self._apply_position()
+            self._apply_position(force_reconfigure=True)
 
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.8")
+            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.9")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -1757,6 +1845,9 @@ def run_gui() -> int:
 
         def _tick_clock(self):
             self.watch_clock.step_tick()
+            self._anim_frame = (self._anim_frame + 1) % 12
+            if not self.cfg.get("collapsed", False) and self.isVisible():
+                self._render_info()
 
         def _render_info(self):
             t = self.local_data
@@ -1768,93 +1859,146 @@ def run_gui() -> int:
             g = self._screen_avail()
             res_txt = f"{g.width()}x{g.height()}" if g else "1920x1080"
 
-            c1, c2, _, _, font_col, _ = self._resolve_colors()
+            c1, c2, _, _, font_col, panel_hex = self._resolve_colors()
             ff = html.escape(str(self.cfg.get("font_family", "JetBrains Mono")))
-            fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
+            fs = max(8, min(20, int(self.cfg.get("font_size", 9))))
+            hide_bg = bool(self.cfg.get("hide_background", False)) or (self.cfg.get("bg_mode") == "no-bg")
+            hide_bd = bool(self.cfg.get("hide_border", False))
 
-            # Prefer live CYBER // ANONYMOUS MODE IP & Geo the instant identity changes!
+            # Derive subtle separated category card surface tint & border visibility
+            qc1 = QColor(c1)
+            qbg = QColor(panel_hex) if QColor(panel_hex).isValid() else QColor("#040a14")
+            card_bg = "transparent" if hide_bg else f"rgba({min(255, qbg.red() + 10)},{min(255, qbg.green() + 14)},{min(255, qbg.blue() + 22)},145)"
+            card_bd = "none" if hide_bd else f"1px solid rgba({qc1.red()},{qc1.green()},{qc1.blue()},115)"
+            card_left = "none" if hide_bd else f"3px solid {c2}"
+            hdr_bg = "transparent" if hide_bg else f"rgba({qc1.red()},{qc1.green()},{qc1.blue()},34)"
+            div_bd = "none" if hide_bd else f"1px solid rgba({qc1.red()},{qc1.green()},{qc1.blue()},90)"
+
+            # Live 1Hz real-time text animations (scanner sweep, pulse beacons, live activity equalizers)
+            af = self._anim_frame
+            scan_bars = ["█▓▒░░", "░█▓▒░", "░░█▓▒", "▒░░█▓", "▓▒░░█", "█▓▒░░"]
+            sweep = scan_bars[af % len(scan_bars)]
+            pulse_active = ("◉", "●", "◎", "●")[af % 4]
+            pulse_idle = ("○", "◌", "○", "◦")[af % 4]
+            chevrons = ("▸▸", "▹▸", "▸▹", "▹▹")[af % 4]
+            eq_frames = ["▁▃▆▄", "▂▅▇▃", "▄▇▅▂", "▆▄▂▅", "▃▆▄▇", "▅▂▆▃"]
+            eq_live = eq_frames[af % len(eq_frames)]
+
+            def mini_meter(pct: float) -> str:
+                filled = max(0, min(6, int(round(pct / 100.0 * 6))))
+                return ("▰" * filled) + ("▱" * (6 - filled))
+
+            # Live CYBER // ANONYMOUS MODE values (mirroring full Anonymous Mode HUD + live logs!)
+            anon_on = bool(t.get("anon_active"))
             live_ip = t.get("anon_ipv4") or m["pub_ip"]
-            live_geo = (t.get("anon_country") if t.get("anon_active") and t.get("anon_country") else m["geo"])
-            anon_dot = "●" if t.get("anon_active") else "○"
-            anon_col = c2 if t.get("anon_active") else font_col
+            live_geo = (t.get("anon_country") if anon_on and t.get("anon_country") else m["geo"])
+            live_isp = (t.get("anon_isp") if anon_on and t.get("anon_isp") else m["isp"])
+            tor_tag = " [TOR VERIFIED]" if t.get("anon_is_tor") else (" [TOR SYNC]" if anon_on else "")
+            anon_dot = pulse_active if anon_on else pulse_idle
+            anon_col = c2 if anon_on else "#ffd166"
+            anon_logs = t.get("anon_logs") or []
+            if not anon_logs:
+                anon_logs = ["Active Tor Shield • Zero Leaks" if anon_on else "Standby — Click 🛡 to Engage"]
 
-            def sec(title: str, first: bool = False) -> str:
+            def category_card(num: str, title: str, badge: str, inner_html: str, first: bool = False) -> str:
                 mt = "1px" if first else "5px"
                 return (
-                    f"<p style='margin:{mt} 2px 2px 2px;color:{c1};"
-                    f"font-weight:700;letter-spacing:0.3px;'>"
-                    f"◈ {html.escape(title)}</p>"
+                    f"<table width='100%' cellspacing='0' cellpadding='0' "
+                    f"style='margin-top:{mt};background-color:{card_bg};"
+                    f"border:{card_bd};border-left:{card_left};'>"
+                    f"<tr><td style='background-color:{hdr_bg};padding:2px 6px;"
+                    f"color:{c1};font-weight:800;letter-spacing:0.35px;'>"
+                    f"<span style='color:{c2};'>[{html.escape(num)}]</span> {html.escape(title)} "
+                    f"<span style='color:{c2};font-weight:700;'>{html.escape(badge)}</span>"
+                    f"</td></tr>"
+                    f"<tr><td style='padding:3px 5px 4px 6px;'>{inner_html}</td></tr>"
+                    f"</table>"
                 )
 
-            def kv_table(rows_list: list) -> str:
+            def kv_rows(rows_list: list) -> str:
                 trs = []
                 for item in rows_list:
                     key, val = item[0], item[1]
                     vc = item[2] if len(item) > 2 and item[2] else font_col
                     trs.append(
                         f"<tr>"
-                        f"<td valign='top' style='padding:0 3px 1px 10px;white-space:nowrap;color:{c2};font-weight:600;'>{html.escape(key)}</td>"
+                        f"<td valign='top' style='padding:0 4px 1px 2px;white-space:nowrap;color:{c2};font-weight:700;'>{html.escape(key)}</td>"
                         f"<td valign='top' style='padding:0 4px 1px 0;color:{c1};'>:</td>"
                         f"<td valign='top' style='padding:0 2px 1px 0;color:{vc};'>{html.escape(str(val))}</td>"
                         f"</tr>"
                     )
                 return "<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(trs) + "</table>"
 
-            def plain_indent(text_line: str) -> str:
-                esc = html.escape(text_line).replace(" ", "&nbsp;")
-                return (
-                    f"<p style='margin:0px 2px 1px 10px;color:{font_col};'>"
-                    f"{esc}</p>"
+            def plain_lines(lines_list: list, col: str = "") -> str:
+                vc = col or font_col
+                return "".join(
+                    f"<p style='margin:0px 2px 1px 2px;color:{vc};'>"
+                    f"{html.escape(str(ln)).replace(' ', '&nbsp;')}</p>"
+                    for ln in lines_list if str(ln).strip()
                 )
 
-            proc_html = "".join(
-                plain_indent(ln) for ln in str(t.get("top_procs", "")).splitlines() if ln.strip()
+            # [01] CYBER // ANONYMOUS MODE — Full Real-Time State, Multi-ID, Relay & Live Logs
+            anon_rows = kv_rows([
+                ("STATE",  f"{anon_dot} {t.get('anon_mode', 'STANDBY // DIRECT')}", anon_col),
+                ("EXIT",   f"{live_ip}{tor_tag}", c1),
+                ("LOC",    f"{live_geo} ({live_isp[:16]})"),
+                ("SLOT",   f"{t.get('anon_slot_label', 'ID-01')} • {t.get('anon_policy', 'SOCIAL')}"),
+                ("SHIELD", f"IPv6:{'DROP' if anon_on else 'STD'} | DNS:{t.get('anon_dns', 'DHCP')} | UDP:{t.get('anon_webrtc', 'STD')}"),
+                ("RELAY",  str(t.get("anon_relay", "TOR-ONLY"))[:38]),
+                ("ID/FP",  f"{t.get('anon_persona', 'DIRECT')} | FP:{t.get('anon_fp', 'NATIVE')[:10]} | ROT:{t.get('anon_rot', 0)}"),
+            ])
+            log_box = (
+                f"<div style='margin-top:2px;padding:2px 4px;border-top:{div_bd};'>"
+                + "".join(
+                    f"<p style='margin:0;color:{c1};font-size:{max(8, fs - 1)}px;'>"
+                    f"{chevrons} {html.escape(ln[:48])}</p>"
+                    for ln in anon_logs[-3:]
+                )
+                + "</div>"
             )
+
+            # [02] SYSTEM HARDWARE & AUDIO (with live CPU/RAM animated micro-meters!)
+            hw_rows = kv_rows([
+                ("HOST",   f"{t['host']} • KERNEL {t['kernel']}"),
+                ("UPTIME", f"{t['uptime']} | LOAD {t['load_txt']} | {res_txt}"),
+                ("CPU",    f"{mini_meter(float(t['cpu_pct']))} {t['cpu_model']}"),
+                ("GPU",    t["gpu_model"]),
+                ("RAM",    f"{mini_meter(float(t['mem_pct']))} {t['mem_txt']} | ZRAM:{t['swap_txt']}"),
+                ("DISK",   f"{t['disk_txt']} | {t['power']}"),
+                ("AUDIO",  f"{eq_live} {t['audio']}"),
+            ])
+
+            # [03] NETWORK, FIREWALL & LOCAL AI
+            net_rows = kv_rows([
+                ("NIC",    f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
+                ("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
+                ("SEC",    f"VPN:{t['vpn']} | {t['firewall']} ({t['ports']} ports)"),
+                ("MESH",   f"{t['mesh']} | W3D:{t['world_up']}"),
+                ("AI",     f"{pulse_active} OLLAMA {t.get('ollama_up', 'READY')} (100% LOCAL LLM)"),
+            ])
+
+            # [04] TOP LIVE PROCESSES (Sorted by CPU%)
+            proc_html = plain_lines(str(t.get("top_procs", "")).splitlines())
+
+            # [05] LIVE CRYPTO & FOREX (USD)
+            mkt_html = plain_lines([m["crypto"], m["forex_1"], m["forex_2"]])
 
             parts = [
                 f"<div style=\"font-family:'{ff}','JetBrains Mono',monospace;font-size:{fs}px;\">",
-                sec("CYBER // ANONYMOUS MODE", first=True),
-                kv_table([
-                    ("STATE", f"{anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}", anon_col),
-                    ("EXIT",  f"{live_ip} | {t.get('anon_ipv6', 'DIRECT')}"),
-                    ("ID/FP", f"{t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})"),
-                ]),
-
-                sec(f"HARDWARE // {t['host']} ({t['uptime']})"),
-                kv_table([
-                    ("CPU",   t["cpu_model"]),
-                    ("GPU",   t["gpu_model"]),
-                    ("LOAD",  f"{t['load_txt']} | {res_txt}"),
-                    ("RAM",   f"{t['mem_txt']} | ZRAM:{t['swap_txt']}"),
-                    ("DISK",  f"{t['disk_txt']} | {t['power']}"),
-                    ("AUDIO", t["audio"]),
-                ]),
-
-                sec("LIVE NETWORK & SECURITY"),
-                kv_table([
-                    ("NIC",    f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
-                    ("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
-                    ("PUB IP", f"{live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})"),
-                    ("GEO",    live_geo),
-                    ("VPN",    f"{t['vpn']} | {t['firewall']} ({t['ports']}p)"),
-                    ("MESH",   f"{t['mesh']} | W3D:{t['world_up']}"),
-                    ("OLLAMA", f"{t.get('ollama_up', 'READY')} (100% LOCAL AI)"),
-                ]),
-
-                sec("TOP PROCESSES (CPU / MEM)"),
-                proc_html,
-
-                sec("LIVE CRYPTO & FOREX (USD)"),
-                plain_indent(str(m["crypto"])),
-                plain_indent(str(m["forex_1"])),
-                plain_indent(str(m["forex_2"])),
+                category_card("01", "CYBER // ANONYMOUS & LOGS", f"[{sweep}]", anon_rows + log_box, first=True),
+                category_card("02", "SYSTEM HARDWARE & AUDIO", f"{chevrons}", hw_rows),
+                category_card("03", "NETWORK, SECURITY & AI", f"{eq_live}", net_rows),
+                category_card("04", "TOP LIVE PROCESSES", "SORT:CPU%", proc_html),
+                category_card("05", "LIVE CRYPTO & FOREX", f"{pulse_active} LIVE", mkt_html),
                 "</div>",
             ]
             self.info_lbl.setText("".join(parts))
             if not self.cfg.get("collapsed", False):
                 w, target_h = self._panel_dims()
-                if abs(self.height() - target_h) > 6:
+                if abs(self.height() - target_h) > 6 or abs(self.width() - w) > 4:
                     self.setFixedSize(w, target_h)
+                    if self.cfg.get("pinned_right", True):
+                        self._apply_position(force_reconfigure=True)
 
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
