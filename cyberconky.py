@@ -958,7 +958,7 @@ def run_gui() -> int:
         def __init__(self, cfg: dict, on_apply, parent=None):
             super().__init__(parent)
             self.setWindowTitle(f"CyberConky v{APP_VERSION} // Theme, Panel & Font Studio")
-            self.resize(375, 420)
+            self.resize(410, 355)
             self.setStyleSheet(
                 "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:10px;}"
                 "QComboBox,QSpinBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;border-radius:3px;padding:4px 8px;}"
@@ -1418,18 +1418,19 @@ def run_gui() -> int:
 
         def _panel_dims(self):
             g = self._screen_avail()
-            max_h = (g.height() - 16) if g else 740
+            max_h = (g.height() - 16) if g else 760
             if self.cfg.get("collapsed"):
                 return 202, 30
-            # Snug compact height based on actual rendered content (saves massive right-side space!)
             w = 326
-            self.info_lbl.setMaximumWidth(w - 28)
-            hint_h = self.panel.sizeHint().height()
-            if hint_h < 400:
-                fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
-                clk_h = 78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114
-                hint_h = clk_h + 70 + (fs * 44)
-            target_h = min(max_h, max(470, min(720, hint_h + 6)))
+            text_w = w - 26
+            self.info_lbl.setFixedWidth(text_w)
+            lbl_h = self.info_lbl.heightForWidth(text_w)
+            if lbl_h < 180:
+                lbl_h = self.info_lbl.sizeHint().height()
+            clk_h = self.watch_clock.height() or (78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114)
+            # header(22) + clock(clk_h) + 2 bars(26) + layouts/margins(34) + exact wrapped RichText height + 10px bottom breathing room
+            exact_h = 22 + clk_h + 26 + 34 + lbl_h + 10
+            target_h = min(max_h, max(440, exact_h))
             return w, int(target_h)
 
         def _reconfigure_kwin(self):
@@ -1760,28 +1761,31 @@ def run_gui() -> int:
             anon_col = c2 if t.get("anon_active") else font_col
 
             def sec(title: str, first: bool = False) -> str:
-                mt = "1px" if first else "6px"
+                mt = "1px" if first else "5px"
                 return (
-                    f"<p style='margin:{mt} 4px 2px 2px;color:{c1};"
+                    f"<p style='margin:{mt} 2px 2px 2px;color:{c1};"
                     f"font-weight:700;letter-spacing:0.3px;'>"
                     f"◈ {html.escape(title)}</p>"
                 )
 
-            def row(key: str, val: str, val_col: str = "") -> str:
-                vc = val_col or font_col
-                k_pad = html.escape(key.ljust(6)).replace(" ", "&nbsp;")
-                return (
-                    f"<p style='margin:0px 4px 1px 10px;'>"
-                    f"<span style='color:{c2};font-weight:600;'>{k_pad}</span>"
-                    f"<span style='color:{c1};'>:&nbsp;</span>"
-                    f"<span style='color:{vc};'>{html.escape(str(val))}</span>"
-                    f"</p>"
-                )
+            def kv_table(rows_list: list) -> str:
+                trs = []
+                for item in rows_list:
+                    key, val = item[0], item[1]
+                    vc = item[2] if len(item) > 2 and item[2] else font_col
+                    trs.append(
+                        f"<tr>"
+                        f"<td valign='top' style='padding:0 3px 1px 10px;white-space:nowrap;color:{c2};font-weight:600;'>{html.escape(key)}</td>"
+                        f"<td valign='top' style='padding:0 4px 1px 0;color:{c1};'>:</td>"
+                        f"<td valign='top' style='padding:0 2px 1px 0;color:{vc};'>{html.escape(str(val))}</td>"
+                        f"</tr>"
+                    )
+                return "<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(trs) + "</table>"
 
             def plain_indent(text_line: str) -> str:
                 esc = html.escape(text_line).replace(" ", "&nbsp;")
                 return (
-                    f"<p style='margin:0px 4px 1px 10px;color:{font_col};'>"
+                    f"<p style='margin:0px 2px 1px 10px;color:{font_col};'>"
                     f"{esc}</p>"
                 )
 
@@ -1792,26 +1796,32 @@ def run_gui() -> int:
             parts = [
                 f"<div style=\"font-family:'{ff}','JetBrains Mono',monospace;font-size:{fs}px;\">",
                 sec("CYBER // ANONYMOUS MODE", first=True),
-                row("STATE", f"{anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}", anon_col),
-                row("EXIT", f"{live_ip} | {t.get('anon_ipv6', 'DIRECT')}"),
-                row("ID/FP", f"{t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})"),
+                kv_table([
+                    ("STATE", f"{anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}", anon_col),
+                    ("EXIT",  f"{live_ip} | {t.get('anon_ipv6', 'DIRECT')}"),
+                    ("ID/FP", f"{t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})"),
+                ]),
 
                 sec(f"HARDWARE // {t['host']} ({t['uptime']})"),
-                row("CPU", t["cpu_model"]),
-                row("GPU", t["gpu_model"]),
-                row("LOAD", f"{t['load_txt']} | {res_txt}"),
-                row("RAM", f"{t['mem_txt']} | ZRAM:{t['swap_txt']}"),
-                row("DISK", f"{t['disk_txt']} | {t['power']}"),
-                row("AUDIO", t["audio"]),
+                kv_table([
+                    ("CPU",   t["cpu_model"]),
+                    ("GPU",   t["gpu_model"]),
+                    ("LOAD",  f"{t['load_txt']} | {res_txt}"),
+                    ("RAM",   f"{t['mem_txt']} | ZRAM:{t['swap_txt']}"),
+                    ("DISK",  f"{t['disk_txt']} | {t['power']}"),
+                    ("AUDIO", t["audio"]),
+                ]),
 
                 sec("LIVE NETWORK & SECURITY"),
-                row("NIC", f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
-                row("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
-                row("PUB IP", f"{live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})"),
-                row("GEO", live_geo),
-                row("VPN", f"{t['vpn']} | {t['firewall']} ({t['ports']}p)"),
-                row("MESH", f"{t['mesh']} | W3D:{t['world_up']}"),
-                row("OLLAMA", f"{t.get('ollama_up', 'READY')} (100% LOCAL AI)"),
+                kv_table([
+                    ("NIC",    f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
+                    ("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
+                    ("PUB IP", f"{live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})"),
+                    ("GEO",    live_geo),
+                    ("VPN",    f"{t['vpn']} | {t['firewall']} ({t['ports']}p)"),
+                    ("MESH",   f"{t['mesh']} | W3D:{t['world_up']}"),
+                    ("OLLAMA", f"{t.get('ollama_up', 'READY')} (100% LOCAL AI)"),
+                ]),
 
                 sec("TOP PROCESSES (CPU / MEM)"),
                 proc_html,
@@ -1825,7 +1835,7 @@ def run_gui() -> int:
             self.info_lbl.setText("".join(parts))
             if not self.cfg.get("collapsed", False):
                 w, target_h = self._panel_dims()
-                if abs(self.height() - target_h) > 10:
+                if abs(self.height() - target_h) > 6:
                     self.setFixedSize(w, target_h)
 
     app = QApplication(sys.argv)
