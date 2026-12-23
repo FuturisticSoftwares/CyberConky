@@ -21,6 +21,7 @@ Features   :
 =============================================================================
 """
 
+import html
 import json
 import math
 import os
@@ -45,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.8.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -81,10 +82,18 @@ CLOCK_TEMPLATES = [
 ]
 
 DEFAULT_CFG = {
-    "bg_mode": "transparent",   # transparent (default!) | glass | solid
-    "accent": "cryo-cyan",      # cryo-cyan | emerald | ultraviolet | gold | crimson | titanium | amber | neon-pink | cobalt
+    "bg_mode": "transparent",        # transparent | no-bg | glass | solid
+    "accent": "cryo-cyan",           # preset key OR "custom"
+    "custom_accent": "#38ecff",      # custom primary HUD accent / border / header color
+    "custom_accent2": "#6aff9c",     # custom secondary accent / progress bar color
+    "panel_color": "#040a14",        # custom translucent panel background tint color
+    "font_color_preset": "ice-white", # preset key OR "match-theme" OR "custom"
+    "font_color": "#eefbff",         # custom/active body text font color
+    "font_family": "JetBrains Mono", # JetBrains Mono | Fira Code | DejaVu Sans Mono | Ubuntu Mono | Monospace
+    "font_size": 9,                  # 8..12 px
+    "user_custom_theme": False,      # Preserves user's Settings panel Theme/Font choices across reboots!
     "clock_mode": "smartwatch-ring",
-    "clock_theme": "cryo-cyan", # Independent or synced clock face color preset
+    "clock_theme": "cryo-cyan",      # Independent or synced clock face color preset
     "opacity": 32,
     "collapsed": False,
     "pinned_right": True,
@@ -104,6 +113,27 @@ ACCENTS = {
     "neon-pink":   ("#ff3eb5", "#38ecff"),
     "cobalt":      ("#4ea1ff", "#38ecff"),
 }
+
+FONT_COLOR_PRESETS = {
+    "ice-white":    "#eefbff",
+    "neon-cyan":    "#7df9ff",
+    "matrix-green": "#7dffb3",
+    "solar-amber":  "#ffd479",
+    "cyber-pink":   "#ff9ee5",
+    "ultraviolet":  "#dec4ff",
+    "gold-leaf":    "#ffe599",
+    "soft-silver":  "#cbd5e1",
+    "match-theme":  "match-theme",
+    "custom":       "custom",
+}
+
+FONT_FAMILIES = [
+    "JetBrains Mono",
+    "Fira Code",
+    "DejaVu Sans Mono",
+    "Ubuntu Mono",
+    "Monospace",
+]
 
 RADIO_STATIONS = [
     ("DEF CON Radio (CyberSec)", "https://ice2.somafm.com/defcon-128-mp3"),
@@ -483,6 +513,7 @@ def run_gui() -> int:
     from PyQt6.QtGui import QColor, QFont, QPainter, QPen
     from PyQt6.QtWidgets import (
         QApplication,
+        QColorDialog,
         QComboBox,
         QDialog,
         QFormLayout,
@@ -492,6 +523,7 @@ def run_gui() -> int:
         QProgressBar,
         QPushButton,
         QSlider,
+        QSpinBox,
         QVBoxLayout,
         QWidget,
     )
@@ -925,70 +957,230 @@ def run_gui() -> int:
     class ConfigDialog(QDialog):
         def __init__(self, cfg: dict, on_apply, parent=None):
             super().__init__(parent)
-            self.setWindowTitle("CyberConky v2.2 // HUD Settings")
-            self.resize(310, 215)
+            self.setWindowTitle(f"CyberConky v{APP_VERSION} // Theme, Panel & Font Studio")
+            self.resize(375, 420)
             self.setStyleSheet(
-                "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:10.5px;}"
-                "QComboBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;padding:3px 7px;}"
+                "QDialog,QWidget{background:#050c18;color:#dff6ff;font-family:'JetBrains Mono',monospace;font-size:10px;}"
+                "QComboBox,QSpinBox,QPushButton{background:#0a1c30;color:#38ecff;border:1px solid #1b5472;border-radius:3px;padding:4px 8px;}"
+                "QPushButton:hover{border-color:#6aff9c;color:#ffffff;}"
             )
+            self._on_apply = on_apply
+            self._c1 = str(cfg.get("custom_accent", "#38ecff"))
+            self._c2 = str(cfg.get("custom_accent2", "#6aff9c"))
+            self._panel_hex = str(cfg.get("panel_color", "#040a14"))
+            self._font_hex = str(cfg.get("font_color", "#eefbff"))
+
             form = QFormLayout(self)
+            form.setSpacing(7)
+            form.setContentsMargins(12, 12, 12, 12)
+
+            # 1. Panel Style & Background Color
             self.bg_box = QComboBox()
-            self.bg_box.addItems(["transparent", "glass", "solid"])
-            self.bg_box.setCurrentText(cfg["bg_mode"] if cfg["bg_mode"] in ("transparent", "glass", "solid") else "transparent")
+            self.bg_box.addItems(["transparent", "no-bg", "glass", "solid"])
+            cur_bg = cfg.get("bg_mode", "transparent")
+            self.bg_box.setCurrentText(cur_bg if cur_bg in ("transparent", "no-bg", "glass", "solid") else "transparent")
 
+            self.panel_color_btn = QPushButton()
+            self.panel_color_btn.clicked.connect(self._pick_panel_color)
+
+            self.op_slider = QSlider(Qt.Orientation.Horizontal)
+            self.op_slider.setRange(0, 95)
+            self.op_slider.setValue(int(cfg.get("opacity", 32)))
+
+            # 2. HUD Color Theme & Custom Accent Swatches
             self.acc_box = QComboBox()
-            self.acc_box.addItems(list(ACCENTS.keys()))
-            self.acc_box.setCurrentText(cfg["accent"] if cfg["accent"] in ACCENTS else "cryo-cyan")
+            acc_items = list(ACCENTS.keys()) + ["custom"]
+            self.acc_box.addItems(acc_items)
+            cur_acc = cfg.get("accent", "cryo-cyan")
+            self.acc_box.setCurrentText(cur_acc if cur_acc in acc_items else "cryo-cyan")
+            self.acc_box.currentTextChanged.connect(self._on_accent_preset_changed)
 
+            acc_row = QHBoxLayout()
+            acc_row.setSpacing(6)
+            self.c1_btn = QPushButton()
+            self.c1_btn.clicked.connect(self._pick_c1)
+            self.c2_btn = QPushButton()
+            self.c2_btn.clicked.connect(self._pick_c2)
+            acc_row.addWidget(self.c1_btn, 1)
+            acc_row.addWidget(self.c2_btn, 1)
+
+            # 3. Font Color, Font Family & Font Size
+            self.font_preset_box = QComboBox()
+            fp_items = list(FONT_COLOR_PRESETS.keys())
+            self.font_preset_box.addItems(fp_items)
+            cur_fp = cfg.get("font_color_preset", "ice-white")
+            self.font_preset_box.setCurrentText(cur_fp if cur_fp in fp_items else "ice-white")
+            self.font_preset_box.currentTextChanged.connect(self._on_font_preset_changed)
+
+            self.font_color_btn = QPushButton()
+            self.font_color_btn.clicked.connect(self._pick_font_color)
+
+            font_row = QHBoxLayout()
+            font_row.setSpacing(6)
+            self.font_fam_box = QComboBox()
+            self.font_fam_box.addItems(FONT_FAMILIES)
+            cur_fam = cfg.get("font_family", "JetBrains Mono")
+            self.font_fam_box.setCurrentText(cur_fam if cur_fam in FONT_FAMILIES else "JetBrains Mono")
+            self.font_size_spin = QSpinBox()
+            self.font_size_spin.setRange(8, 12)
+            self.font_size_spin.setSuffix(" px")
+            self.font_size_spin.setValue(max(8, min(12, int(cfg.get("font_size", 9)))))
+            font_row.addWidget(self.font_fam_box, 2)
+            font_row.addWidget(self.font_size_spin, 1)
+
+            # 4. SmartWatch Clock Template & Theme
             self.clk_box = QComboBox()
             self.clk_box.addItems(CLOCK_TEMPLATES)
             cur_cm = cfg.get("clock_mode", "smartwatch-ring")
             self.clk_box.setCurrentText(cur_cm if cur_cm in CLOCK_TEMPLATES else "smartwatch-ring")
 
             self.clk_theme_box = QComboBox()
-            self.clk_theme_box.addItems(list(ACCENTS.keys()))
+            clk_items = list(ACCENTS.keys()) + ["custom"]
+            self.clk_theme_box.addItems(clk_items)
             cur_ct = cfg.get("clock_theme", cfg.get("accent", "cryo-cyan"))
-            self.clk_theme_box.setCurrentText(cur_ct if cur_ct in ACCENTS else "cryo-cyan")
+            self.clk_theme_box.setCurrentText(cur_ct if cur_ct in clk_items else "cryo-cyan")
 
-            self.op_slider = QSlider(Qt.Orientation.Horizontal)
-            self.op_slider.setRange(0, 90)
-            self.op_slider.setValue(int(cfg["opacity"]))
-
-            form.addRow("Background:", self.bg_box)
-            form.addRow("HUD Accent:", self.acc_box)
-            form.addRow("Clock Template:", self.clk_box)
+            form.addRow("Panel Style:", self.bg_box)
+            form.addRow("Panel Color:", self.panel_color_btn)
+            form.addRow("Panel Opacity:", self.op_slider)
+            form.addRow("Theme Accent:", self.acc_box)
+            form.addRow("Custom Colors:", acc_row)
+            form.addRow("Font Theme:", self.font_preset_box)
+            form.addRow("Font Color:", self.font_color_btn)
+            form.addRow("Font / Size:", font_row)
+            form.addRow("Clock Face:", self.clk_box)
             form.addRow("Clock Theme:", self.clk_theme_box)
-            form.addRow("Tint Opacity:", self.op_slider)
 
-            btn = QPushButton("APPLY & SAVE")
-            btn.clicked.connect(lambda: (
-                on_apply({
-                    "bg_mode": self.bg_box.currentText(),
-                    "accent": self.acc_box.currentText(),
-                    "clock_mode": self.clk_box.currentText(),
-                    "clock_theme": self.clk_theme_box.currentText(),
-                    "opacity": self.op_slider.value(),
-                }),
-                self.accept(),
-            ))
-            form.addRow(btn)
+            self._refresh_swatches()
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(6)
+            prev_btn = QPushButton("LIVE PREVIEW")
+            prev_btn.clicked.connect(lambda: self._on_apply(self._collect()))
+            reset_btn = QPushButton("RESET")
+            reset_btn.clicked.connect(self._reset_defaults)
+            save_btn = QPushButton("APPLY & SAVE")
+            save_btn.setStyleSheet("background:#0d3b4c;color:#6aff9c;border:1px solid #6aff9c;font-weight:700;padding:5px 10px;")
+            save_btn.clicked.connect(lambda: (self._on_apply(self._collect()), self.accept()))
+            btn_row.addWidget(prev_btn)
+            btn_row.addWidget(reset_btn)
+            btn_row.addWidget(save_btn)
+            form.addRow(btn_row)
+
+        def _swatch_css(self, hex_col: str) -> str:
+            qc = QColor(hex_col)
+            lum = 0.299 * qc.red() + 0.587 * qc.green() + 0.114 * qc.blue()
+            fg = "#040a14" if lum > 145 else "#eefbff"
+            return f"background:{hex_col};color:{fg};border:1px solid #38ecff;font-weight:700;padding:4px 8px;"
+
+        def _refresh_swatches(self):
+            self.panel_color_btn.setText(f"Panel Tint: {self._panel_hex.upper()}")
+            self.panel_color_btn.setStyleSheet(self._swatch_css(self._panel_hex))
+            self.c1_btn.setText(f"Border: {self._c1.upper()}")
+            self.c1_btn.setStyleSheet(self._swatch_css(self._c1))
+            self.c2_btn.setText(f"Accent2: {self._c2.upper()}")
+            self.c2_btn.setStyleSheet(self._swatch_css(self._c2))
+            self.font_color_btn.setText(f"Font Color: {self._font_hex.upper()}")
+            self.font_color_btn.setStyleSheet(self._swatch_css(self._font_hex))
+
+        def _on_accent_preset_changed(self, name: str):
+            if name in ACCENTS:
+                self._c1, self._c2 = ACCENTS[name]
+                if self.clk_theme_box.currentText() != "custom":
+                    self.clk_theme_box.setCurrentText(name)
+                if self.font_preset_box.currentText() == "match-theme":
+                    self._font_hex = self._c1
+                self._refresh_swatches()
+
+        def _on_font_preset_changed(self, name: str):
+            val = FONT_COLOR_PRESETS.get(name, "#eefbff")
+            if val == "match-theme":
+                self._font_hex = self._c1
+            elif val != "custom":
+                self._font_hex = val
+            self._refresh_swatches()
+
+        def _pick_panel_color(self):
+            col = QColorDialog.getColor(QColor(self._panel_hex), self, "Pick CyberConky Panel Background Color")
+            if col.isValid():
+                self._panel_hex = col.name()
+                self._refresh_swatches()
+
+        def _pick_c1(self):
+            col = QColorDialog.getColor(QColor(self._c1), self, "Pick Primary HUD Theme / Border Color")
+            if col.isValid():
+                self._c1 = col.name()
+                self.acc_box.setCurrentText("custom")
+                self.clk_theme_box.setCurrentText("custom")
+                self._refresh_swatches()
+
+        def _pick_c2(self):
+            col = QColorDialog.getColor(QColor(self._c2), self, "Pick Secondary Accent / Progress Bar Color")
+            if col.isValid():
+                self._c2 = col.name()
+                self.acc_box.setCurrentText("custom")
+                self.clk_theme_box.setCurrentText("custom")
+                self._refresh_swatches()
+
+        def _pick_font_color(self):
+            col = QColorDialog.getColor(QColor(self._font_hex), self, "Pick CyberConky Text Font Color")
+            if col.isValid():
+                self._font_hex = col.name()
+                self.font_preset_box.setCurrentText("custom")
+                self._refresh_swatches()
+
+        def _reset_defaults(self):
+            self.bg_box.setCurrentText("transparent")
+            self.acc_box.setCurrentText("cryo-cyan")
+            self.clk_box.setCurrentText("smartwatch-ring")
+            self.clk_theme_box.setCurrentText("cryo-cyan")
+            self.font_preset_box.setCurrentText("ice-white")
+            self.font_fam_box.setCurrentText("JetBrains Mono")
+            self.font_size_spin.setValue(9)
+            self.op_slider.setValue(32)
+            self._c1, self._c2 = ACCENTS["cryo-cyan"]
+            self._panel_hex = "#040a14"
+            self._font_hex = "#eefbff"
+            self._refresh_swatches()
+            vals = self._collect()
+            vals["user_custom_theme"] = False
+            self._on_apply(vals)
+
+        def _collect(self) -> dict:
+            return {
+                "bg_mode": self.bg_box.currentText(),
+                "accent": self.acc_box.currentText(),
+                "custom_accent": self._c1,
+                "custom_accent2": self._c2,
+                "panel_color": self._panel_hex,
+                "font_color_preset": self.font_preset_box.currentText(),
+                "font_color": self._font_hex,
+                "font_family": self.font_fam_box.currentText(),
+                "font_size": int(self.font_size_spin.value()),
+                "clock_mode": self.clk_box.currentText(),
+                "clock_theme": self.clk_theme_box.currentText(),
+                "opacity": int(self.op_slider.value()),
+                "user_custom_theme": True,
+            }
 
     class WorkerSignals(QObject):
         local_ready = pyqtSignal(dict)
         market_ready = pyqtSignal(dict)
 
     class HudPanelFrame(QFrame):
-        """Explicit QPainter glass HUD panel so translucent rendering NEVER blanks on VirtualBox VMSVGA."""
+        """Explicit QPainter glass HUD panel with customizable Panel Tint Color & Border Accent."""
         def __init__(self):
             super().__init__()
             self._c1 = QColor("#38ecff")
             self._c2 = QColor("#6aff9c")
+            self._bg = QColor("#040a14")
             self._bg_alpha = 132
 
-        def set_hud_palette(self, c1_hex: str, c2_hex: str, bg_alpha: int):
+        def set_hud_palette(self, c1_hex: str, c2_hex: str, bg_alpha: int, panel_hex: str = "#040a14"):
             self._c1 = QColor(c1_hex)
             self._c2 = QColor(c2_hex)
-            self._bg_alpha = max(60, min(245, int(bg_alpha)))
+            self._bg = QColor(panel_hex) if QColor(panel_hex).isValid() else QColor("#040a14")
+            self._bg_alpha = max(0, min(245, int(bg_alpha)))
             self.update()
 
         def paintEvent(self, evt):
@@ -996,8 +1188,12 @@ def run_gui() -> int:
             try:
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 r = QRectF(1.0, 1.0, max(2.0, self.width() - 2.0), max(2.0, self.height() - 2.0))
-                p.setBrush(QColor(4, 10, 20, self._bg_alpha))
-                p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), 190), 1.5))
+                if self._bg_alpha > 0:
+                    p.setBrush(QColor(self._bg.red(), self._bg.green(), self._bg.blue(), self._bg_alpha))
+                else:
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                border_alpha = 195 if self._bg_alpha > 0 else 145
+                p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), border_alpha), 1.5))
                 p.drawRoundedRect(r, 6.0, 6.0)
                 # Crisp left neon accent bar
                 p.setPen(Qt.PenStyle.NoPen)
@@ -1062,17 +1258,17 @@ def run_gui() -> int:
             self.panel = HudPanelFrame()
             self.panel.setObjectName("hudPanel")
             pv = QVBoxLayout(self.panel)
-            pv.setContentsMargins(8, 5, 8, 7)
-            pv.setSpacing(4)
+            pv.setContentsMargins(10, 6, 10, 8)
+            pv.setSpacing(3)
 
             # UPPER PANEL HEADER BAR — ALL Mini Buttons Neatly Aligned on Top-Right!
             top_bar = QHBoxLayout()
-            top_bar.setContentsMargins(0, 0, 0, 2)
+            top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.7")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v2.8")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
-            self.grip_lbl.setStyleSheet("font-size: 8.5px; font-weight: 700; letter-spacing: 0.4px;")
+            self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
             top_bar.addWidget(self.grip_lbl, 1)
 
             self.anon_btn = QPushButton("🛡")
@@ -1125,14 +1321,14 @@ def run_gui() -> int:
             top_bar.addWidget(self.toggle_btn)
             pv.addLayout(top_bar)
 
-            # Collapsible Body Container
+            # Collapsible Body Container — Tightly Top-Aligned Right Under CPU & RAM Bars!
             self.body_widget = QWidget()
             bv = QVBoxLayout(self.body_widget)
-            bv.setContentsMargins(0, 0, 0, 0)
-            bv.setSpacing(4)
+            bv.setContentsMargins(2, 0, 2, 0)
+            bv.setSpacing(3)
 
             self.watch_clock = SmartWatchHudClock()
-            bv.addWidget(self.watch_clock)
+            bv.addWidget(self.watch_clock, 0, Qt.AlignmentFlag.AlignHCenter)
 
             self.cpu_bar = QProgressBar()
             self.cpu_bar.setFormat("CPU %p%")
@@ -1142,10 +1338,14 @@ def run_gui() -> int:
             bv.addWidget(self.mem_bar)
 
             self.info_lbl = QLabel("Collecting real system telemetry...")
+            self.info_lbl.setTextFormat(Qt.TextFormat.RichText)
+            self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
             self.info_lbl.setWordWrap(True)
+            self.info_lbl.setContentsMargins(2, 2, 2, 0)
             self.info_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            # Note: Avoid QGraphicsDropShadowEffect on WA_TranslucentBackground (breaks visibility on VirtualBox VMSVGA!)
-            bv.addWidget(self.info_lbl, 1)
+            # Top-aligned directly beneath CPU/RAM progress bars (NO vertical-center gap!)
+            bv.addWidget(self.info_lbl, 0, Qt.AlignmentFlag.AlignTop)
+            bv.addStretch(1)
 
             pv.addWidget(self.body_widget, 1)
             outer.addWidget(self.panel)
@@ -1195,6 +1395,10 @@ def run_gui() -> int:
                 if not force and mt == self._theme_mtime:
                     return
                 self._theme_mtime = mt
+                # Respect custom theme/font picked by user in CyberConky Settings on startup;
+                # only auto-follow when user actively switches system theme later (not force)!
+                if force and self.cfg.get("user_custom_theme"):
+                    return
                 for line in THEME_STATE_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
                     if line.startswith("CYBERDECK_THEME="):
                         tname = line.split("=", 1)[1].strip()
@@ -1217,7 +1421,16 @@ def run_gui() -> int:
             max_h = (g.height() - 16) if g else 740
             if self.cfg.get("collapsed"):
                 return 202, 30
-            return 326, min(790, max(520, max_h))
+            # Snug compact height based on actual rendered content (saves massive right-side space!)
+            w = 326
+            self.info_lbl.setMaximumWidth(w - 28)
+            hint_h = self.panel.sizeHint().height()
+            if hint_h < 400:
+                fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
+                clk_h = 78 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 114
+                hint_h = clk_h + 70 + (fs * 44)
+            target_h = min(max_h, max(470, min(720, hint_h + 6)))
+            return w, int(target_h)
 
         def _reconfigure_kwin(self):
             """Ask KWin (Wayland/X11) to apply updated kwinrulesrc immediately."""
@@ -1369,53 +1582,85 @@ def run_gui() -> int:
         def mouseDoubleClickEvent(self, _e):
             self._snap_right_edge()
 
+        def _resolve_colors(self):
+            acc_key = self.cfg.get("accent", "cryo-cyan")
+            if acc_key == "custom":
+                c1 = str(self.cfg.get("custom_accent", "#38ecff"))
+                c2 = str(self.cfg.get("custom_accent2", "#6aff9c"))
+            else:
+                c1, c2 = ACCENTS.get(acc_key, ACCENTS["cryo-cyan"])
+
+            ct_key = self.cfg.get("clock_theme") or acc_key
+            if ct_key == "custom":
+                cc1, cc2 = str(self.cfg.get("custom_accent", c1)), str(self.cfg.get("custom_accent2", c2))
+            else:
+                cc1, cc2 = ACCENTS.get(ct_key, (c1, c2))
+
+            fp = self.cfg.get("font_color_preset", "ice-white")
+            if fp == "match-theme":
+                font_col = c1
+            elif fp == "custom":
+                font_col = str(self.cfg.get("font_color", "#eefbff"))
+            else:
+                font_col = FONT_COLOR_PRESETS.get(fp, str(self.cfg.get("font_color", "#eefbff")))
+                if font_col in ("match-theme", "custom"):
+                    font_col = c1
+
+            panel_hex = str(self.cfg.get("panel_color", "#040a14"))
+            return c1, c2, cc1, cc2, font_col, panel_hex
+
         def _apply_style(self):
-            c1, c2 = ACCENTS.get(self.cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
-            qc1 = QColor(c1)
+            c1, c2, cc1, cc2, font_col, panel_hex = self._resolve_colors()
             bg_mode = self.cfg.get("bg_mode", "transparent")
             alpha = int((int(self.cfg.get("opacity", 32)) / 100.0) * 255)
             if bg_mode == "solid":
-                bg_alpha = 238
-                bg_css = f"background: transparent; border: none;"
+                bg_alpha = 240
+            elif bg_mode == "no-bg":
+                bg_alpha = 0
             elif bg_mode == "glass":
                 bg_alpha = max(85, alpha)
-                bg_css = f"background: transparent; border: none;"
             else:
-                # Default TRANSPARENT mode: QPainter draws crisp translucent dark-glass + neon border!
-                bg_alpha = max(116, min(168, alpha + 45))
-                bg_css = f"background: transparent; border: none;"
-            self.panel.set_hud_palette(c1, c2, bg_alpha)
+                bg_alpha = max(85, min(175, alpha + 38))
+            self.panel.set_hud_palette(c1, c2, bg_alpha, panel_hex)
 
-            cc1, cc2 = ACCENTS.get(self.cfg.get("clock_theme") or self.cfg.get("accent", "cryo-cyan"), (c1, c2))
             cm = self.cfg.get("clock_mode", "smartwatch-ring")
             if cm not in CLOCK_TEMPLATES:
                 cm = "smartwatch-ring"
             self.watch_clock.set_style(cc1, cc2, cm)
 
+            ff = str(self.cfg.get("font_family", "JetBrains Mono"))
+            fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
+
             self.setStyleSheet(f"""
-                QFrame#hudPanel {{ {bg_css} }}
-                QLabel {{ color: #eefbff; font-family: 'JetBrains Mono', monospace; font-size: 9px; background: transparent; }}
+                QFrame#hudPanel {{ background: transparent; border: none; }}
+                QLabel {{ color: {font_col}; font-family: '{ff}', 'JetBrains Mono', monospace; font-size: {fs}px; background: transparent; }}
                 QPushButton {{
                     background: rgba(5, 15, 28, 185); color: {c1};
                     border: 1px solid {c1}; border-radius: 3px;
-                    font-family: 'JetBrains Mono', monospace; font-size: 9px; font-weight: 700; padding: 0px;
+                    font-family: '{ff}', 'JetBrains Mono', monospace; font-size: 9px; font-weight: 700; padding: 0px;
                 }}
                 QPushButton:hover {{ color: #ffffff; border-color: {c2}; background: rgba(12, 34, 56, 225); }}
                 QProgressBar {{
-                    background: rgba(6, 18, 32, 150); border: 1px solid {c1};
-                    border-radius: 3px; text-align: center; color: #ffffff; height: 11px; font-size: 8px;
+                    background: rgba(6, 18, 32, 155); border: 1px solid {c1};
+                    border-radius: 3px; text-align: center; color: {font_col};
+                    font-family: '{ff}', 'JetBrains Mono', monospace; height: 11px; font-size: 8px; font-weight: 700;
                 }}
                 QProgressBar::chunk {{ background: {c2}; }}
             """)
+            self.grip_lbl.setStyleSheet(
+                f"color: {c1}; font-family: '{ff}', monospace; font-size: 9px; font-weight: 700; letter-spacing: 0.4px;"
+            )
+            self._render_info()
+            self._apply_position()
 
         def _set_collapsed(self, state: bool, persist: bool = True):
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.7")
+            self.grip_lbl.setText("HUD" if state else "⋮⋮ CYBERCONKY v2.8")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
-            self._apply_position()
+            self._apply_position(force_reconfigure=True)
 
         def _toggle_collapse(self):
             self._set_collapsed(not self.cfg.get("collapsed", False))
@@ -1504,43 +1749,84 @@ def run_gui() -> int:
             g = self._screen_avail()
             res_txt = f"{g.width()}x{g.height()}" if g else "1920x1080"
 
+            c1, c2, _, _, font_col, _ = self._resolve_colors()
+            ff = html.escape(str(self.cfg.get("font_family", "JetBrains Mono")))
+            fs = max(8, min(12, int(self.cfg.get("font_size", 9))))
+
             # Prefer live CYBER // ANONYMOUS MODE IP & Geo the instant identity changes!
             live_ip = t.get("anon_ipv4") or m["pub_ip"]
             live_geo = (t.get("anon_country") if t.get("anon_active") and t.get("anon_country") else m["geo"])
             anon_dot = "●" if t.get("anon_active") else "○"
+            anon_col = c2 if t.get("anon_active") else font_col
 
-            lines = [
-                f"◈ CYBER // ANONYMOUS MODE",
-                f"STATE : {anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}",
-                f"EXIT  : {live_ip} | {t.get('anon_ipv6', 'DIRECT')}",
-                f"ID/FP : {t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})",
-                "",
-                f"◈ HARDWARE // {t['host']} ({t['uptime']})",
-                f"CPU   : {t['cpu_model']}",
-                f"GPU   : {t['gpu_model']}",
-                f"LOAD  : {t['load_txt']} | {res_txt}",
-                f"RAM   : {t['mem_txt']} | ZRAM:{t['swap_txt']}",
-                f"DISK  : {t['disk_txt']} | {t['power']}",
-                f"AUDIO : {t['audio']}",
-                "",
-                f"◈ LIVE NETWORK & SECURITY",
-                f"NIC   : {t['iface']} -> {t['priv_ip']} ({t['net_speed']})",
-                f"GW/DNS: {t['gw_ip']} / {t['dns']}",
-                f"PUB IP: {live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})",
-                f"GEO   : {live_geo}",
-                f"VPN   : {t['vpn']} | {t['firewall']} ({t['ports']}p)",
-                f"MESH  : {t['mesh']} | W3D:{t['world_up']}",
-                f"OLLAMA: {t.get('ollama_up', 'READY')} (100% LOCAL AI)",
-                "",
-                f"◈ TOP PROCESSES (CPU / MEM)",
-                f"{t['top_procs']}",
-                "",
-                f"◈ LIVE CRYPTO & FOREX (USD)",
-                f"{m['crypto']}",
-                f"{m['forex_1']}",
-                f"{m['forex_2']}",
+            def sec(title: str, first: bool = False) -> str:
+                mt = "1px" if first else "6px"
+                return (
+                    f"<p style='margin:{mt} 4px 2px 2px;color:{c1};"
+                    f"font-weight:700;letter-spacing:0.3px;'>"
+                    f"◈ {html.escape(title)}</p>"
+                )
+
+            def row(key: str, val: str, val_col: str = "") -> str:
+                vc = val_col or font_col
+                k_pad = html.escape(key.ljust(6)).replace(" ", "&nbsp;")
+                return (
+                    f"<p style='margin:0px 4px 1px 10px;'>"
+                    f"<span style='color:{c2};font-weight:600;'>{k_pad}</span>"
+                    f"<span style='color:{c1};'>:&nbsp;</span>"
+                    f"<span style='color:{vc};'>{html.escape(str(val))}</span>"
+                    f"</p>"
+                )
+
+            def plain_indent(text_line: str) -> str:
+                esc = html.escape(text_line).replace(" ", "&nbsp;")
+                return (
+                    f"<p style='margin:0px 4px 1px 10px;color:{font_col};'>"
+                    f"{esc}</p>"
+                )
+
+            proc_html = "".join(
+                plain_indent(ln) for ln in str(t.get("top_procs", "")).splitlines() if ln.strip()
+            )
+
+            parts = [
+                f"<div style=\"font-family:'{ff}','JetBrains Mono',monospace;font-size:{fs}px;\">",
+                sec("CYBER // ANONYMOUS MODE", first=True),
+                row("STATE", f"{anon_dot} {t.get('anon_mode', 'STANDBY (DIRECT)')}", anon_col),
+                row("EXIT", f"{live_ip} | {t.get('anon_ipv6', 'DIRECT')}"),
+                row("ID/FP", f"{t.get('anon_persona', 'DIRECT-HOST')} (ROT:{t.get('anon_rot', 0)})"),
+
+                sec(f"HARDWARE // {t['host']} ({t['uptime']})"),
+                row("CPU", t["cpu_model"]),
+                row("GPU", t["gpu_model"]),
+                row("LOAD", f"{t['load_txt']} | {res_txt}"),
+                row("RAM", f"{t['mem_txt']} | ZRAM:{t['swap_txt']}"),
+                row("DISK", f"{t['disk_txt']} | {t['power']}"),
+                row("AUDIO", t["audio"]),
+
+                sec("LIVE NETWORK & SECURITY"),
+                row("NIC", f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
+                row("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
+                row("PUB IP", f"{live_ip} ({'TOR EXIT' if t.get('anon_active') else m['isp']})"),
+                row("GEO", live_geo),
+                row("VPN", f"{t['vpn']} | {t['firewall']} ({t['ports']}p)"),
+                row("MESH", f"{t['mesh']} | W3D:{t['world_up']}"),
+                row("OLLAMA", f"{t.get('ollama_up', 'READY')} (100% LOCAL AI)"),
+
+                sec("TOP PROCESSES (CPU / MEM)"),
+                proc_html,
+
+                sec("LIVE CRYPTO & FOREX (USD)"),
+                plain_indent(str(m["crypto"])),
+                plain_indent(str(m["forex_1"])),
+                plain_indent(str(m["forex_2"])),
+                "</div>",
             ]
-            self.info_lbl.setText("\n".join(lines))
+            self.info_lbl.setText("".join(parts))
+            if not self.cfg.get("collapsed", False):
+                w, target_h = self._panel_dims()
+                if abs(self.height() - target_h) > 10:
+                    self.setFixedSize(w, target_h)
 
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
