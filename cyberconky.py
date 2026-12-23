@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -511,67 +511,246 @@ def collect_local_telemetry() -> dict:
     }
 
 
+_MARKET_CACHE = {
+    "pub_ip": "SYNCING...",
+    "geo": "LOCAL / ZERO-LEAK",
+    "isp": "DIRECT",
+    "crypto_1": "BTC SYNCING... | ETH -- | SOL --",
+    "crypto_2": "BNB -- | XRP -- | DOGE --",
+    "crypto_src": "SYNC",
+    "crypto_ts": "--:--:--",
+    "crypto_prices": {},
+    "forex_1": "PHP -- | JPY -- | KRW -- | CNY --",
+    "forex_2": "SGD -- | HKD -- | TWD -- | AUD --",
+    "forex_3": "EUR -- | GBP -- | KWD -- | AED -- | CAD -- | CHF --",
+    "forex_src": "SYNC",
+    "forex_ts": "--:--:--",
+}
+_MARKET_LOCK = threading.Lock()
+
+
+def _http_get_json(url: str, timeout: float = 6.0):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) CyberConky/3.1",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def _fmt_crypto_tick(sym: str, price: float, pct: float | None, prev_map: dict) -> str:
+    prev = prev_map.get(sym)
+    if pct is not None:
+        arrow = "▲" if pct >= 0 else "▼"
+        pct_s = f"{arrow}{abs(pct):.1f}%"
+    elif prev is not None and prev > 0:
+        arrow = "▲" if price >= prev else "▼"
+        pct_s = arrow
+    else:
+        pct_s = ""
+    if price >= 1000:
+        p_s = f"${price:,.0f}"
+    elif price >= 10:
+        p_s = f"${price:,.2f}"
+    elif price >= 1:
+        p_s = f"${price:.3f}"
+    else:
+        p_s = f"${price:.4f}"
+    return f"{sym} {p_s}{pct_s}"
+
+
+def fetch_live_crypto() -> dict:
+    """
+    Real-Time 15-Second Multi-Provider Tor-Friendly Crypto Exchange Feed:
+    Automatic failover: Binance -> Kraken -> Coinbase -> CoinGecko.
+    Never overwrites valid prices with '--' during transient Tor circuit rotations!
+    """
+    prices = {}
+    pcts = {}
+    src = ""
+
+    # 1) Binance Real-Time 24h Spot Ticker (sub-second live price + exact 24h %)
+    try:
+        u = "https://api.binance.com/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22DOGEUSDT%22%5D"
+        arr = _http_get_json(u, timeout=5.5)
+        if isinstance(arr, list):
+            for it in arr:
+                s = str(it.get("symbol", "")).replace("USDT", "")
+                if s in ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"):
+                    prices[s] = float(it.get("lastPrice", 0) or 0)
+                    pcts[s] = float(it.get("priceChangePercent", 0) or 0)
+            if prices.get("BTC", 0) > 0:
+                src = "BINANCE"
+    except Exception:
+        pass
+
+    # 2) Kraken Public Ticker (100% Tor-friendly, zero API key!)
+    if not src:
+        try:
+            u = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD,ETHUSD,SOLUSD,XRPUSD,XDGUSD"
+            res = (_http_get_json(u, timeout=6.5) or {}).get("result") or {}
+            kmap = {
+                "XXBTZUSD": "BTC", "XBTUSD": "BTC",
+                "XETHZUSD": "ETH", "ETHUSD": "ETH",
+                "SOLUSD": "SOL",
+                "XXRPZUSD": "XRP", "XRPUSD": "XRP",
+                "XDGUSD": "DOGE", "DOGEUSD": "DOGE",
+            }
+            for k, v in res.items():
+                sym = kmap.get(k)
+                if not sym:
+                    for mk, mv in kmap.items():
+                        if mk in k:
+                            sym = mv
+                            break
+                if sym and isinstance(v, dict):
+                    last = float((v.get("c") or [0])[0] or 0)
+                    opn = float(v.get("o") or 0)
+                    if last > 0:
+                        prices[sym] = last
+                        if opn > 0:
+                            pcts[sym] = ((last - opn) / opn) * 100.0
+            if prices.get("BTC", 0) > 0:
+                src = "KRAKEN"
+        except Exception:
+            pass
+
+    # 3) Coinbase Real-Time Spot Rates (100% Tor-friendly CDN!)
+    if not src:
+        try:
+            rates = ((_http_get_json("https://api.coinbase.com/v2/exchange-rates?currency=USD", timeout=6.5) or {}).get("data") or {}).get("rates") or {}
+            for sym in ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"):
+                rv = float(rates.get(sym) or 0)
+                if rv > 0:
+                    prices[sym] = 1.0 / rv
+            if prices.get("BTC", 0) > 0:
+                src = "COINBASE"
+        except Exception:
+            pass
+
+    # 4) CoinGecko Fallback
+    if not src:
+        try:
+            u = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin,ripple,dogecoin&vs_currencies=usd&include_24hr_change=true"
+            c = _http_get_json(u, timeout=6.5) or {}
+            cmap = {
+                "bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL",
+                "binancecoin": "BNB", "ripple": "XRP", "dogecoin": "DOGE",
+            }
+            for cid, sym in cmap.items():
+                row = c.get(cid) or {}
+                pv = float(row.get("usd") or 0)
+                if pv > 0:
+                    prices[sym] = pv
+                    if "usd_24h_change" in row and row["usd_24h_change"] is not None:
+                        pcts[sym] = float(row["usd_24h_change"])
+            if prices.get("BTC", 0) > 0:
+                src = "COINGECKO"
+        except Exception:
+            pass
+
+    with _MARKET_LOCK:
+        if src and prices:
+            prev = dict(_MARKET_CACHE.get("crypto_prices") or {})
+            row1 = [
+                _fmt_crypto_tick(s, prices[s], pcts.get(s), prev)
+                for s in ("BTC", "ETH", "SOL") if s in prices and prices[s] > 0
+            ]
+            row2 = [
+                _fmt_crypto_tick(s, prices[s], pcts.get(s), prev)
+                for s in ("BNB", "XRP", "DOGE") if s in prices and prices[s] > 0
+            ]
+            if row1:
+                _MARKET_CACHE["crypto_1"] = " | ".join(row1)
+            if row2:
+                _MARKET_CACHE["crypto_2"] = " | ".join(row2)
+            _MARKET_CACHE["crypto_prices"].update(prices)
+            _MARKET_CACHE["crypto_src"] = src
+            _MARKET_CACHE["crypto_ts"] = datetime.now().strftime("%H:%M:%S")
+        return dict(_MARKET_CACHE)
+
+
 def fetch_network_and_markets() -> dict:
-    out = {
-        "pub_ip": "OFFLINE",
-        "geo": "LOCAL / ZERO-LEAK",
-        "isp": "DIRECT",
-        "crypto": "BTC -- | ETH -- | SOL --",
-        "forex_1": "PHP -- | JPY -- | KRW --",
-        "forex_2": "KWD -- | HKD -- | SGD -- | CNY --",
-    }
-    # If CYBER // ANONYMOUS MODE is active, NEVER display or cache any direct Real ISP / Real Location!
+    # 1) Refresh Real-Time Crypto immediately as part of market sync
+    fetch_live_crypto()
+
+    # 2) Public IP (STRICTLY bypassed if CYBER // ANONYMOUS MODE is active so zero Real ISP/Location ever caches!)
     anon_on = False
     try:
         if ANON_STATE_PATH.exists():
             ad = json.loads(ANON_STATE_PATH.read_text(encoding="utf-8", errors="ignore"))
             if ad.get("active"):
                 anon_on = True
-                out["pub_ip"] = str(ad.get("ipv4") or "TOR CIRCUIT SYNCING")
-                out["geo"] = str(ad.get("country") or "MASKED (TOR SHIELD)")
-                out["isp"] = str(ad.get("isp") or "REAL ISP HIDDEN")
+                with _MARKET_LOCK:
+                    _MARKET_CACHE["pub_ip"] = str(ad.get("ipv4") or "TOR CIRCUIT SYNCING")
+                    _MARKET_CACHE["geo"] = str(ad.get("country") or "MASKED (TOR SHIELD)")
+                    _MARKET_CACHE["isp"] = str(ad.get("isp") or "REAL ISP HIDDEN")
     except Exception:
         pass
 
     if not anon_on:
         try:
-            req = urllib.request.Request("https://ipwho.is/", headers={"User-Agent": "CyberConky/2.2"})
-            with urllib.request.urlopen(req, timeout=5) as r:
-                d = json.loads(r.read().decode("utf-8"))
-                if d.get("success", True) and d.get("ip"):
-                    out["pub_ip"] = d.get("ip", "N/A")
-                    lat = d.get("latitude", 0)
-                    lon = d.get("longitude", 0)
-                    city = d.get("city", "")
-                    cc = d.get("country_code", "")
-                    out["geo"] = f"{city}, {cc} ({lat:.2f}, {lon:.2f})"
-                    out["isp"] = (d.get("connection", {}) or {}).get("isp", "ISP")[:20]
+            d = _http_get_json("https://ipwho.is/", timeout=5.5)
+            if isinstance(d, dict) and d.get("success", True) and d.get("ip"):
+                lat = float(d.get("latitude") or 0)
+                lon = float(d.get("longitude") or 0)
+                city = d.get("city", "")
+                cc = d.get("country_code", "")
+                with _MARKET_LOCK:
+                    _MARKET_CACHE["pub_ip"] = str(d.get("ip", "N/A"))
+                    _MARKET_CACHE["geo"] = f"{city}, {cc} ({lat:.2f}, {lon:.2f})"
+                    _MARKET_CACHE["isp"] = str((d.get("connection", {}) or {}).get("isp", "ISP"))[:20]
         except Exception:
             pass
 
+    # 3) Real-Time Global Money Currencies (3-provider Tor-proof failover: ER-API -> jsDelivr Currency CDN -> Frankfurter ECB)
+    fx = {}
+    fx_src = ""
     try:
-        u = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd"
-        req = urllib.request.Request(u, headers={"User-Agent": "CyberConky/2.2"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            c = json.loads(r.read().decode("utf-8"))
-            btc = c.get("bitcoin", {}).get("usd", 0)
-            eth = c.get("ethereum", {}).get("usd", 0)
-            sol = c.get("solana", {}).get("usd", 0)
-            out["crypto"] = f"BTC ${btc:,.0f} | ETH ${eth:,.0f} | SOL ${sol:,.1f}"
+        d = _http_get_json("https://open.er-api.com/v6/latest/USD", timeout=6.0)
+        rates = (d or {}).get("rates") or {}
+        if rates.get("PHP") or rates.get("EUR"):
+            fx = {k.upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float))}
+            fx_src = "ER-API"
     except Exception:
         pass
 
-    try:
-        req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "CyberConky/2.2"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            fx = json.loads(r.read().decode("utf-8")).get("rates", {})
-            if fx:
-                out["forex_1"] = f"PHP {fx.get('PHP',0):.2f} | JPY {fx.get('JPY',0):.1f} | KRW {fx.get('KRW',0):.0f}"
-                out["forex_2"] = f"KWD {fx.get('KWD',0):.3f} | HKD {fx.get('HKD',0):.2f} | SGD {fx.get('SGD',0):.2f} | CNY {fx.get('CNY',0):.2f}"
-    except Exception:
-        pass
+    if not fx:
+        try:
+            d = _http_get_json("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=6.5)
+            rates = (d or {}).get("usd") or {}
+            if rates.get("php") or rates.get("eur"):
+                fx = {k.upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float))}
+                fx_src = "CDN-FX"
+        except Exception:
+            pass
 
-    return out
+    if not fx:
+        try:
+            d = _http_get_json("https://api.frankfurter.app/latest?from=USD", timeout=6.0)
+            rates = (d or {}).get("rates") or {}
+            if rates.get("EUR"):
+                fx = {k.upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float))}
+                fx_src = "ECB-FX"
+        except Exception:
+            pass
+
+    with _MARKET_LOCK:
+        if fx:
+            def _r(code: str, dec: int = 2) -> str:
+                v = fx.get(code)
+                if not v:
+                    return f"{code} --"
+                return f"{code} {v:.{dec}f}"
+            _MARKET_CACHE["forex_1"] = f"{_r('PHP',2)} | {_r('JPY',1)} | {_r('KRW',0)} | {_r('CNY',2)}"
+            _MARKET_CACHE["forex_2"] = f"{_r('SGD',2)} | {_r('HKD',2)} | {_r('TWD',1)} | {_r('AUD',2)}"
+            _MARKET_CACHE["forex_3"] = f"{_r('EUR',2)} | {_r('GBP',2)} | {_r('KWD',3)} | {_r('AED',2)} | {_r('CAD',2)} | {_r('CHF',2)}"
+            _MARKET_CACHE["forex_src"] = fx_src
+            _MARKET_CACHE["forex_ts"] = datetime.now().strftime("%H:%M:%S")
+        return dict(_MARKET_CACHE)
 
 
 def run_gui() -> int:
@@ -1344,10 +1523,9 @@ def run_gui() -> int:
                 "anon_active": False, "anon_mode": "STANDBY (DIRECT)", "anon_ipv4": "",
                 "anon_ipv6": "DIRECT", "anon_country": "", "anon_persona": "DIRECT-HOST", "anon_rot": 0,
             }
-            self.market_data = {
-                "pub_ip": "SYNCING...", "geo": "RESOLVING...", "isp": "...",
-                "crypto": "BTC/ETH/SOL SYNC...", "forex_1": "FX SYNC...", "forex_2": "",
-            }
+            self.market_data = dict(_MARKET_CACHE)
+            self._crypto_busy = False
+            self._market_busy = False
             self.wsig = WorkerSignals()
             self.wsig.local_ready.connect(self._on_local_ready)
             self.wsig.market_ready.connect(self._on_market_ready)
@@ -1381,7 +1559,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.0")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.1")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setToolTip("Drag header to move • Drag left/bottom edges or corners to resize & auto-add left columns!")
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
@@ -1566,9 +1744,13 @@ def run_gui() -> int:
             self.t_local.timeout.connect(self._refresh_local_async)
             self.t_local.start(3000)
 
+            self.t_crypto = QTimer(self)
+            self.t_crypto.timeout.connect(self._refresh_crypto_async)
+            self.t_crypto.start(15000)
+
             self.t_net = QTimer(self)
             self.t_net.timeout.connect(self._refresh_markets_async)
-            self.t_net.start(300000)
+            self.t_net.start(60000)
 
             self.t_anchor = QTimer(self)
             self.t_anchor.timeout.connect(self._check_screen_anchor)
@@ -1586,6 +1768,8 @@ def run_gui() -> int:
             self._tick_clock()
             self._refresh_local_async()
             self._refresh_markets_async()
+            # Fast boot retry in case DHCP/network interface was still coming up at login
+            QTimer.singleShot(5500, self._boot_retry_markets)
 
         def _sync_from_system_theme(self, force: bool = False):
             try:
@@ -2128,7 +2312,7 @@ def run_gui() -> int:
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
             self.resize_footer_w.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.0{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
+            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.1{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -2194,11 +2378,31 @@ def run_gui() -> int:
                 daemon=True,
             ).start()
 
+        def _refresh_crypto_async(self):
+            if self._crypto_busy:
+                return
+            self._crypto_busy = True
+            def _run():
+                try:
+                    self.wsig.market_ready.emit(fetch_live_crypto())
+                finally:
+                    self._crypto_busy = False
+            threading.Thread(target=_run, daemon=True).start()
+
         def _refresh_markets_async(self):
-            threading.Thread(
-                target=lambda: self.wsig.market_ready.emit(fetch_network_and_markets()),
-                daemon=True,
-            ).start()
+            if self._market_busy:
+                return
+            self._market_busy = True
+            def _run():
+                try:
+                    self.wsig.market_ready.emit(fetch_network_and_markets())
+                finally:
+                    self._market_busy = False
+            threading.Thread(target=_run, daemon=True).start()
+
+        def _boot_retry_markets(self):
+            if self.market_data.get("crypto_src") == "SYNC" or self.market_data.get("forex_src") == "SYNC":
+                self._refresh_markets_async()
 
         def _on_local_ready(self, data: dict):
             self.local_data = data
@@ -2356,8 +2560,19 @@ def run_gui() -> int:
             # [04] TOP LIVE PROCESSES (Sorted by CPU%)
             proc_html = plain_lines(str(t.get("top_procs", "")).splitlines())
 
-            # [05] LIVE CRYPTO & FOREX (USD)
-            mkt_html = plain_lines([m["crypto"], m["forex_1"], m["forex_2"]])
+            # [05] REAL-TIME CRYPTO & GLOBAL MONEY CURRENCIES (15s Live Crypto + 60s Live Forex)
+            c_src = str(m.get("crypto_src", "SYNC"))
+            c_ts = str(m.get("crypto_ts", "--:--:--"))
+            f_src = str(m.get("forex_src", "SYNC"))
+            f_ts = str(m.get("forex_ts", "--:--:--"))
+            mkt_rows = kv_rows([
+                ("CRYPTO", str(m.get("crypto_1", "BTC SYNCING...")), c2),
+                ("ALTS",   str(m.get("crypto_2", "BNB -- | XRP -- | DOGE --")), c1),
+                ("ASIA 1", str(m.get("forex_1", "PHP -- | JPY -- | KRW -- | CNY --"))),
+                ("ASIA 2", str(m.get("forex_2", "SGD -- | HKD -- | TWD -- | AUD --"))),
+                ("GLOBAL", str(m.get("forex_3", "EUR -- | GBP -- | KWD -- | AED --"))),
+                ("SYNC",   f"1 USD BASE • {c_src} {c_ts} | {f_src} {f_ts}", c1),
+            ])
 
             # Build all 5 separated category cards with vertical weights for smart dynamic right-to-left reflow!
             cards = [
@@ -2365,7 +2580,7 @@ def run_gui() -> int:
                 (10, "02", "SYSTEM HARDWARE & AUDIO", f"{chevrons}", hw_rows),
                 (7,  "03", "NETWORK, SECURITY & AI", f"{eq_live}", net_rows),
                 (6,  "04", "TOP LIVE PROCESSES", "SORT:CPU%", proc_html),
-                (5,  "05", "LIVE CRYPTO & FOREX", f"{pulse_active} LIVE", mkt_html),
+                (8,  "05", "REAL-TIME CRYPTO & FOREX", f"{pulse_active} {c_src}", mkt_rows),
             ]
 
             cur_w = self.width() if self.width() >= 300 else self._unit_col_width()
@@ -2442,7 +2657,7 @@ def run_gui() -> int:
 
             # Update header column indicator badge & resize footer hint
             if not self.cfg.get("collapsed", False):
-                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.0{f' [{cols}C]' if cols > 1 else ''}")
+                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.1{f' [{cols}C]' if cols > 1 else ''}")
                 self.cols_btn.setText(f"{cols}C")
                 self.resize_hint.setText(
                     f"{cols}-COL HUD · {self.width()}×{self.height()} · DRAG EDGES TO RESIZE"
