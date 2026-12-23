@@ -1399,16 +1399,34 @@ def run_gui() -> int:
                 # only auto-follow when user actively switches system theme later (not force)!
                 if force and self.cfg.get("user_custom_theme"):
                     return
+                kv = {}
                 for line in THEME_STATE_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.startswith("CYBERDECK_THEME="):
-                        tname = line.split("=", 1)[1].strip()
-                        acc = THEME_TO_ACCENT.get(tname)
-                        if acc and (self.cfg.get("accent") != acc or self.cfg.get("clock_theme") != acc):
-                            self.cfg["accent"] = acc
-                            self.cfg["clock_theme"] = acc
-                            save_cfg(self.cfg)
-                            self._apply_style()
-                        break
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                tname = kv.get("CYBERDECK_THEME", "")
+                acc = THEME_TO_ACCENT.get(tname)
+                if acc:
+                    changed = False
+                    if self.cfg.get("accent") != acc or self.cfg.get("clock_theme") != acc:
+                        self.cfg["accent"] = acc
+                        self.cfg["clock_theme"] = acc
+                        changed = True
+                    if kv.get("BG_HEX") and self.cfg.get("panel_color") != kv["BG_HEX"]:
+                        self.cfg["panel_color"] = kv["BG_HEX"]
+                        changed = True
+                    if kv.get("FONT_HEX") and (not self.cfg.get("user_custom_theme") or not force):
+                        if self.cfg.get("font_color") != kv["FONT_HEX"]:
+                            self.cfg["font_color_preset"] = "custom"
+                            self.cfg["font_color"] = kv["FONT_HEX"]
+                            changed = True
+                    if kv.get("PRIMARY_HEX"):
+                        self.cfg["custom_accent"] = kv["PRIMARY_HEX"]
+                    if kv.get("SECONDARY_HEX"):
+                        self.cfg["custom_accent2"] = kv["SECONDARY_HEX"]
+                    if changed:
+                        save_cfg(self.cfg)
+                        self._apply_style()
             except Exception:
                 pass
 
