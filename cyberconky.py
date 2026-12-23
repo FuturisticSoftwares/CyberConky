@@ -45,7 +45,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -561,118 +561,124 @@ def run_gui() -> int:
 
         def paintEvent(self, _evt):
             p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            now = datetime.now()
-            utc = datetime.now(timezone.utc)
-            w, h = self.width(), self.height()
-            c1, c2 = QColor(self.c1), QColor(self.c2)
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                now = datetime.now()
+                utc = datetime.now(timezone.utc)
+                w, h = self.width(), self.height()
+                c1, c2 = QColor(self.c1), QColor(self.c2)
 
-            if self.template == "smartwatch-ring":
-                # Circular SmartWatch OS face (left) + live complication badges (right)
-                cx, cy, r = 56.0, h / 2.0, 46.0
-                p.setBrush(QColor(5, 11, 22, 145))
-                p.setPen(QPen(QColor(c1.red(), c1.green(), c1.blue(), 110), 1.4))
-                p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
-                # Concentric Smartwatch Activity Rings: Seconds (outer), CPU (mid), RAM (inner)
-                sec_span = -int((now.second / 60.0) * 360 * 16)
-                cpu_span = -int((self.cpu_pct / 100.0) * 360 * 16)
-                ram_span = -int((self.mem_pct / 100.0) * 360 * 16)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(c1, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawArc(QRectF(cx - r + 3, cy - r + 3, (r - 3) * 2, (r - 3) * 2), 90 * 16, sec_span)
-                p.setPen(QPen(c2, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawArc(QRectF(cx - r + 9, cy - r + 9, (r - 9) * 2, (r - 9) * 2), 90 * 16, cpu_span)
-                p.setPen(QPen(QColor("#ffb830"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawArc(QRectF(cx - r + 15, cy - r + 15, (r - 15) * 2, (r - 15) * 2), 90 * 16, ram_span)
-                # Center Watch Time
-                p.setPen(QColor("#ffffff"))
-                p.setFont(QFont("JetBrains Mono", 13, QFont.Weight.Bold))
-                p.drawText(QRectF(cx - 34, cy - 13, 68, 20), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M"))
-                p.setPen(c2)
-                p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(cx - 28, cy + 5, 56, 14), Qt.AlignmentFlag.AlignCenter, now.strftime(":%S"))
-                # Right Complication Readout
-                p.setPen(c1)
-                p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(114, 12, w - 118, 16), Qt.AlignmentFlag.AlignLeft, "⌚ WATCH OS // RING")
-                p.setPen(QColor("#ffffff"))
-                p.setFont(QFont("JetBrains Mono", 15, QFont.Weight.Bold))
-                p.drawText(QRectF(114, 28, w - 118, 24), Qt.AlignmentFlag.AlignLeft, now.strftime("%H:%M:%S"))
-                p.setPen(QColor("#cfefff"))
-                p.setFont(QFont("JetBrains Mono", 8.5))
-                p.drawText(QRectF(114, 54, w - 118, 16), Qt.AlignmentFlag.AlignLeft, now.strftime("%a %Y-%m-%d"))
-                p.setPen(c2)
-                p.drawText(QRectF(114, 70, w - 118, 16), Qt.AlignmentFlag.AlignLeft, f"UTC {utc.strftime('%H:%M')} • CPU {self.cpu_pct:.0f}%")
-                p.setPen(QColor("#ffb830"))
-                p.drawText(QRectF(114, 86, w - 118, 16), Qt.AlignmentFlag.AlignLeft, f"RAM {self.mem_pct:.0f}% • {self.net_txt[:15]}")
+                if self.template == "smartwatch-ring":
+                    # Circular SmartWatch OS face (left) + live complication badges (right)
+                    cx, cy, r = 56.0, h / 2.0, 46.0
+                    p.setBrush(QColor(5, 11, 22, 145))
+                    p.setPen(QPen(QColor(c1.red(), c1.green(), c1.blue(), 110), 1.4))
+                    p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
+                    # Concentric Smartwatch Activity Rings: Seconds (outer), CPU (mid), RAM (inner)
+                    sec_span = -int((now.second / 60.0) * 360 * 16)
+                    cpu_span = -int((self.cpu_pct / 100.0) * 360 * 16)
+                    ram_span = -int((self.mem_pct / 100.0) * 360 * 16)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(c1, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawArc(QRectF(cx - r + 3, cy - r + 3, (r - 3) * 2, (r - 3) * 2), 90 * 16, sec_span)
+                    p.setPen(QPen(c2, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawArc(QRectF(cx - r + 9, cy - r + 9, (r - 9) * 2, (r - 9) * 2), 90 * 16, cpu_span)
+                    p.setPen(QPen(QColor("#ffb830"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawArc(QRectF(cx - r + 15, cy - r + 15, (r - 15) * 2, (r - 15) * 2), 90 * 16, ram_span)
+                    # Center Watch Time
+                    p.setPen(QColor("#ffffff"))
+                    p.setFont(QFont("JetBrains Mono", 13, QFont.Weight.Bold))
+                    p.drawText(QRectF(cx - 34, cy - 13, 68, 20), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M"))
+                    p.setPen(c2)
+                    p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(cx - 28, cy + 5, 56, 14), Qt.AlignmentFlag.AlignCenter, now.strftime(":%S"))
+                    # Right Complication Readout
+                    p.setPen(c1)
+                    p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(114, 12, w - 118, 16), Qt.AlignmentFlag.AlignLeft, "⌚ WATCH OS // RING")
+                    p.setPen(QColor("#ffffff"))
+                    p.setFont(QFont("JetBrains Mono", 15, QFont.Weight.Bold))
+                    p.drawText(QRectF(114, 28, w - 118, 24), Qt.AlignmentFlag.AlignLeft, now.strftime("%H:%M:%S"))
+                    p.setPen(QColor("#cfefff"))
+                    p.setFont(QFont("JetBrains Mono", 8))
+                    p.drawText(QRectF(114, 54, w - 118, 16), Qt.AlignmentFlag.AlignLeft, now.strftime("%a %Y-%m-%d"))
+                    p.setPen(c2)
+                    p.drawText(QRectF(114, 70, w - 118, 16), Qt.AlignmentFlag.AlignLeft, f"UTC {utc.strftime('%H:%M')} • CPU {self.cpu_pct:.0f}%")
+                    p.setPen(QColor("#ffb830"))
+                    p.drawText(QRectF(114, 86, w - 118, 16), Qt.AlignmentFlag.AlignLeft, f"RAM {self.mem_pct:.0f}% • {self.net_txt[:15]}")
 
-            elif self.template == "smartwatch-tactical":
-                # Rounded-Square Tactical SmartWatch Bezel
-                p.setBrush(QColor(5, 12, 24, 150))
-                p.setPen(QPen(c1, 1.8))
-                p.drawRoundedRect(QRectF(4, 4, w - 8, h - 8), 16, 16)
-                p.setPen(c2)
-                p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(16, 10, w - 32, 16), Qt.AlignmentFlag.AlignLeft, f"⌚ CYBERWATCH OS  •  {now.strftime('%a %d %b').upper()}")
-                p.setPen(QColor("#ffffff"))
-                p.setFont(QFont("JetBrains Mono", 24, QFont.Weight.Bold))
-                p.drawText(QRectF(16, 26, w - 32, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
-                # Complication Pills Bottom Row
-                pills = [
-                    (f"CPU {self.cpu_pct:.0f}%", c1),
-                    (f"RAM {self.mem_pct:.0f}%", c2),
-                    (f"UTC {utc.strftime('%H:%M')}", QColor("#ffb830")),
-                ]
-                pw = (w - 36) / 3.0
-                for idx, (txt, col) in enumerate(pills):
-                    rx = 14 + idx * (pw + 4)
-                    p.setBrush(QColor(10, 26, 44, 165))
-                    p.setPen(QPen(col, 1.1))
-                    p.drawRoundedRect(QRectF(rx, 70, pw, 26), 6, 6)
-                    p.setPen(col)
-                    p.setFont(QFont("JetBrains Mono", 8.5, QFont.Weight.Bold))
-                    p.drawText(QRectF(rx, 70, pw, 26), Qt.AlignmentFlag.AlignCenter, txt)
+                elif self.template == "smartwatch-tactical":
+                    # Rounded-Square Tactical SmartWatch Bezel
+                    p.setBrush(QColor(5, 12, 24, 150))
+                    p.setPen(QPen(c1, 1.8))
+                    p.drawRoundedRect(QRectF(4, 4, w - 8, h - 8), 16, 16)
+                    p.setPen(c2)
+                    p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(16, 10, w - 32, 16), Qt.AlignmentFlag.AlignLeft, f"⌚ CYBERWATCH OS  •  {now.strftime('%a %d %b').upper()}")
+                    p.setPen(QColor("#ffffff"))
+                    p.setFont(QFont("JetBrains Mono", 24, QFont.Weight.Bold))
+                    p.drawText(QRectF(16, 26, w - 32, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
+                    # Complication Pills Bottom Row
+                    pills = [
+                        (f"CPU {self.cpu_pct:.0f}%", c1),
+                        (f"RAM {self.mem_pct:.0f}%", c2),
+                        (f"UTC {utc.strftime('%H:%M')}", QColor("#ffb830")),
+                    ]
+                    pw = (w - 36) / 3.0
+                    for idx, (txt, col) in enumerate(pills):
+                        rx = 14 + idx * (pw + 4)
+                        p.setBrush(QColor(10, 26, 44, 165))
+                        p.setPen(QPen(col, 1.1))
+                        p.drawRoundedRect(QRectF(rx, 70, pw, 26), 6, 6)
+                        p.setPen(col)
+                        p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                        p.drawText(QRectF(rx, 70, pw, 26), Qt.AlignmentFlag.AlignCenter, txt)
 
-            elif self.template == "orbital-analog":
-                self._draw_analog_dial(p, w / 2.0, h / 2.0, 44.0, now)
-                p.setPen(c1)
-                p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(8, 12, 92, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%a %d"))
-                p.drawText(QRectF(8, 30, 92, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%b %Y"))
-                p.setPen(c2)
-                p.drawText(QRectF(w - 96, 12, 88, 18), Qt.AlignmentFlag.AlignRight, f"UTC {utc.strftime('%H:%M')}")
-                p.drawText(QRectF(w - 96, 30, 88, 18), Qt.AlignmentFlag.AlignRight, "ORBITAL")
+                elif self.template == "orbital-analog":
+                    self._draw_analog_dial(p, w / 2.0, h / 2.0, 44.0, now)
+                    p.setPen(c1)
+                    p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(8, 12, 92, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%a %d"))
+                    p.drawText(QRectF(8, 30, 92, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%b %Y"))
+                    p.setPen(c2)
+                    p.drawText(QRectF(w - 96, 12, 88, 18), Qt.AlignmentFlag.AlignRight, f"UTC {utc.strftime('%H:%M')}")
+                    p.drawText(QRectF(w - 96, 30, 88, 18), Qt.AlignmentFlag.AlignRight, "ORBITAL")
 
-            elif self.template == "digital-matrix":
-                p.setBrush(QColor(4, 10, 20, 115))
-                p.setPen(QPen(c1, 1.3))
-                p.drawRoundedRect(QRectF(2, 2, w - 4, h - 4), 6, 6)
-                p.setPen(c2)
-                p.setFont(QFont("JetBrains Mono", 23, QFont.Weight.Bold))
-                p.drawText(QRectF(8, 8, w - 16, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
-                p.setPen(c1)
-                p.setFont(QFont("JetBrains Mono", 8.5, QFont.Weight.Bold))
-                doy = now.timetuple().tm_yday
-                p.drawText(QRectF(8, 46, w - 16, 20), Qt.AlignmentFlag.AlignCenter, f"{now.strftime('%Y-%m-%d %a')} // UTC {utc.strftime('%H:%M')} // D{doy:03d}")
+                elif self.template == "digital-matrix":
+                    p.setBrush(QColor(4, 10, 20, 115))
+                    p.setPen(QPen(c1, 1.3))
+                    p.drawRoundedRect(QRectF(2, 2, w - 4, h - 4), 6, 6)
+                    p.setPen(c2)
+                    p.setFont(QFont("JetBrains Mono", 23, QFont.Weight.Bold))
+                    p.drawText(QRectF(8, 8, w - 16, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
+                    p.setPen(c1)
+                    p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                    doy = now.timetuple().tm_yday
+                    p.drawText(QRectF(8, 46, w - 16, 20), Qt.AlignmentFlag.AlignCenter, f"{now.strftime('%Y-%m-%d %a')} // UTC {utc.strftime('%H:%M')} // D{doy:03d}")
 
-            elif self.template == "minimal-stealth":
-                p.setPen(QColor("#ffffff"))
-                p.setFont(QFont("JetBrains Mono", 22, QFont.Weight.Bold))
-                p.drawText(QRectF(4, 8, w - 8, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
-                p.setPen(c1)
-                p.setFont(QFont("JetBrains Mono", 9))
-                p.drawText(QRectF(4, 44, w - 8, 20), Qt.AlignmentFlag.AlignCenter, f"{now.strftime('%A, %d %B %Y')}  •  UTC {utc.strftime('%H:%M')}")
+                elif self.template == "minimal-stealth":
+                    p.setPen(QColor("#ffffff"))
+                    p.setFont(QFont("JetBrains Mono", 22, QFont.Weight.Bold))
+                    p.drawText(QRectF(4, 8, w - 8, 34), Qt.AlignmentFlag.AlignCenter, now.strftime("%H:%M:%S"))
+                    p.setPen(c1)
+                    p.setFont(QFont("JetBrains Mono", 9))
+                    p.drawText(QRectF(4, 44, w - 8, 20), Qt.AlignmentFlag.AlignCenter, f"{now.strftime('%A, %d %B %Y')}  •  UTC {utc.strftime('%H:%M')}")
 
-            else:  # dual-chrono
-                self._draw_analog_dial(p, 52.0, h / 2.0, 41.0, now)
-                p.setPen(QColor("#ffffff"))
-                p.setFont(QFont("JetBrains Mono", 18, QFont.Weight.Bold))
-                p.drawText(QRectF(108, 22, w - 114, 28), Qt.AlignmentFlag.AlignLeft, now.strftime("%H:%M:%S"))
-                p.setPen(c1)
-                p.setFont(QFont("JetBrains Mono", 9, QFont.Weight.Bold))
-                p.drawText(QRectF(108, 52, w - 114, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%Y-%m-%d %a"))
-                p.setPen(c2)
-                p.drawText(QRectF(108, 70, w - 114, 18), Qt.AlignmentFlag.AlignLeft, f"UTC {utc.strftime('%H:%M')} // DUAL")
+                else:  # dual-chrono
+                    self._draw_analog_dial(p, 52.0, h / 2.0, 41.0, now)
+                    p.setPen(QColor("#ffffff"))
+                    p.setFont(QFont("JetBrains Mono", 18, QFont.Weight.Bold))
+                    p.drawText(QRectF(108, 22, w - 114, 28), Qt.AlignmentFlag.AlignLeft, now.strftime("%H:%M:%S"))
+                    p.setPen(c1)
+                    p.setFont(QFont("JetBrains Mono", 9, QFont.Weight.Bold))
+                    p.drawText(QRectF(108, 52, w - 114, 18), Qt.AlignmentFlag.AlignLeft, now.strftime("%Y-%m-%d %a"))
+                    p.setPen(c2)
+                    p.drawText(QRectF(108, 70, w - 114, 18), Qt.AlignmentFlag.AlignLeft, f"UTC {utc.strftime('%H:%M')} // DUAL")
+            except Exception:
+                pass
+            finally:
+                if p.isActive():
+                    p.end()
 
     class FloatingWebRadioWindow(QWidget):
         """Collapsible / Expandable Lower-Third International Web Radio Stream HUD (SpoofingBrowser Style!)"""
@@ -987,16 +993,21 @@ def run_gui() -> int:
 
         def paintEvent(self, evt):
             p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            r = QRectF(1.0, 1.0, max(2.0, self.width() - 2.0), max(2.0, self.height() - 2.0))
-            p.setBrush(QColor(4, 10, 20, self._bg_alpha))
-            p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), 190), 1.5))
-            p.drawRoundedRect(r, 6.0, 6.0)
-            # Crisp left neon accent bar
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(self._c2)
-            p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
-            p.end()
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                r = QRectF(1.0, 1.0, max(2.0, self.width() - 2.0), max(2.0, self.height() - 2.0))
+                p.setBrush(QColor(4, 10, 20, self._bg_alpha))
+                p.setPen(QPen(QColor(self._c1.red(), self._c1.green(), self._c1.blue(), 190), 1.5))
+                p.drawRoundedRect(r, 6.0, 6.0)
+                # Crisp left neon accent bar
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(self._c2)
+                p.drawRoundedRect(QRectF(1.5, 4.0, 3.0, max(4.0, self.height() - 8.0)), 1.5, 1.5)
+            except Exception:
+                pass
+            finally:
+                if p.isActive():
+                    p.end()
             super().paintEvent(evt)
 
     class CyberConkyDock(QWidget):
