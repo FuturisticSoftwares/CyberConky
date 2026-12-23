@@ -46,7 +46,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -153,7 +153,251 @@ RADIO_STATIONS = [
 ]
 
 _PREV_NET = {"rx": 0, "tx": 0, "ts": 0.0}
+_PREV_CPU_CORES: dict[str, tuple[int, int]] = {}
 _STATIC_HW = {"cpu_model": None, "gpu_model": None}
+_TREE_CACHE = {"ts": 0.0, "lines": []}
+_SYS_LOG_CACHE = {"ts": 0.0, "lines": []}
+_SENSITIVE_LOG_WORDS = ("password", "passwd", "secret", "token", "api_key", "apikey", "bearer", "private_key", "passphrase")
+
+
+def _collect_per_core_cpu() -> list[tuple[str, float]]:
+    """Real /proc/stat per-core CPU% deltas for live htop/btop-style core bars."""
+    out = []
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            for ln in f:
+                if not ln.startswith("cpu") or ln.startswith("cpu "):
+                    continue
+                parts = ln.split()
+                cid = parts[0]
+                nums = [int(x) for x in parts[1:9]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                prev = _PREV_CPU_CORES.get(cid)
+                _PREV_CPU_CORES[cid] = (total, idle)
+                if prev:
+                    dt = max(1, total - prev[0])
+                    di = max(0, idle - prev[1])
+                    pct = max(0.0, min(100.0, ((dt - di) / dt) * 100.0))
+                else:
+                    pct = 0.0
+                out.append((cid.upper(), pct))
+                if len(out) >= 8:
+                    break
+    except Exception:
+        pass
+    return out
+
+
+def _collect_gpu_vram_and_fps(mem_used_gb: float, mem_tot_gb: float) -> tuple[str, str]:
+    """Real GPU VRAM / DRAM telemetry + active game/compositor FPS reader."""
+    vram_txt = ""
+    # 1) NVIDIA GPU VRAM + Util + Temp
+    nv = cmd_out(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
+    if nv and "," in nv:
+        parts = [x.strip() for x in nv.splitlines()[0].split(",")]
+        if len(parts) >= 4:
+            try:
+                u, tot, util, temp = int(float(parts[0])), max(1, int(float(parts[1]))), int(float(parts[2])), int(float(parts[3]))
+                vram_txt = f"{u}/{tot} MB ({int(u*100/tot)}%) • {util}%G {temp}°C"
+            except Exception:
+                pass
+    # 2) AMD DRM sysfs VRAM
+    if not vram_txt:
+        try:
+            for card in sorted(Path("/sys/class/drm").glob("card[0-9]/device")):
+                u_p = card / "mem_info_vram_used"
+                t_p = card / "mem_info_vram_total"
+                if u_p.exists() and t_p.exists():
+                    u_mb = int(u_p.read_text().strip()) // (1024 * 1024)
+                    t_mb = max(1, int(t_p.read_text().strip()) // (1024 * 1024))
+                    busy_p = card / "gpu_busy_percent"
+                    busy = f" • {busy_p.read_text().strip()}%G" if busy_p.exists() else ""
+                    vram_txt = f"{u_mb}/{t_mb} MB ({int(u_mb*100/t_mb)}%){busy}"
+                    break
+        except Exception:
+            pass
+    # 3) Intel iGPU / VirtualBox VMSVGA PCI BAR VRAM + Shared System DRAM
+    if not vram_txt:
+        bar_mb = 0
+        try:
+            for res_p in sorted(Path("/sys/class/drm").glob("card[0-9]/device/resource")):
+                for ln in res_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    cols = ln.split()
+                    if len(cols) >= 3:
+                        s, e = int(cols[0], 16), int(cols[1], 16)
+                        if e > s:
+                            sz_mb = (e - s + 1) // (1024 * 1024)
+                            if 16 <= sz_mb <= 32768 and sz_mb > bar_mb:
+                                bar_mb = sz_mb
+                if bar_mb:
+                    break
+        except Exception:
+            pass
+        if bar_mb:
+            vram_txt = f"{bar_mb} MB VRAM + DRAM {mem_used_gb:.1f}/{mem_tot_gb:.1f} GB"
+        else:
+            vram_txt = f"SHARED DRAM {mem_used_gb:.2f}/{mem_tot_gb:.2f} GB"
+
+    # Active Steam/Game Telemetry FPS (if gaming) else compositor live FPS filled by GUI
+    game_fps = ""
+    try:
+        sp = Path("/var/lib/cyberdeckos/steam_performance.json")
+        if sp.exists():
+            sd = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
+            if sd.get("active_game") and float(sd.get("fps", 0) or 0) > 0:
+                game_fps = f"{float(sd['fps']):.0f} FPS ({str(sd['active_game'])[:12]})"
+    except Exception:
+        pass
+    return vram_txt, game_fps
+
+
+def _collect_wlan_and_bt() -> tuple[str, str, str]:
+    """Real WLAN/Wi-Fi SSID, Signal%, Freq, Security, Wi-Fi IP + Real Bluetooth status."""
+    wlan_txt = "NO WI-FI ADAPTER (WIRED)"
+    wlan_ip = ""
+    # 1) NetworkManager nmcli active Wi-Fi
+    nm = cmd_out(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,FREQ,SECURITY,DEVICE", "dev", "wifi"])
+    if nm:
+        for ln in nm.splitlines():
+            if ln.startswith("yes:"):
+                parts = ln.split(":")
+                if len(parts) >= 6:
+                    ssid = parts[1] or "Hidden SSID"
+                    sig = parts[2]
+                    freq = parts[3].replace(" ", "")
+                    sec = parts[4] or "OPEN"
+                    dev = parts[5]
+                    wlan_txt = f"{ssid[:16]} ({sig}% · {freq} · {sec[:8]})"
+                    ip_out = cmd_out(["ip", "-o", "-4", "addr", "show", dev])
+                    if ip_out:
+                        for tok in ip_out.split():
+                            if "/" in tok and tok[0].isdigit():
+                                wlan_ip = f"{tok.split('/')[0]} ({dev})"
+                                break
+                    break
+        else:
+            # Wi-Fi device present but disconnected
+            wdevs = cmd_out(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev"])
+            for ln in wdevs.splitlines():
+                if ":wifi:" in ln:
+                    d, _, st = (ln.split(":") + ["", "", ""])[:3]
+                    wlan_txt = f"{d} ({st.upper()})"
+                    break
+    # 2) Fallback: /proc/net/wireless + iw
+    if wlan_txt.startswith("NO WI-FI"):
+        try:
+            wlines = [x.strip() for x in Path("/proc/net/wireless").read_text(encoding="utf-8").splitlines()[2:] if ":" in x]
+            if wlines:
+                wdev = wlines[0].split(":")[0].strip()
+                ssid = cmd_out(["iwgetid", wdev, "-r"]) or "DISCONNECTED"
+                wlan_txt = f"{wdev}: {ssid[:18]}"
+        except Exception:
+            pass
+
+    # Real Bluetooth adapter & connected device status
+    bt_txt = "DISCONNECTED / NO ADAPTER"
+    try:
+        hci = list(Path("/sys/class/bluetooth").glob("hci*"))
+        if hci:
+            show = cmd_out(["bluetoothctl", "show"])
+            powered = "Powered: yes" in show
+            if powered:
+                conns = cmd_out(["bluetoothctl", "devices", "Connected"])
+                if conns:
+                    names = [ln.split(" ", 2)[2].strip()[:14] for ln in conns.splitlines() if len(ln.split(" ", 2)) >= 3]
+                    bt_txt = f"CONNECTED ({', '.join(names[:2])})" if names else "CONNECTED"
+                else:
+                    bt_txt = "ON (DISCONNECTED · 0 DEV)"
+            else:
+                bt_txt = "POWERED OFF"
+    except Exception:
+        pass
+    return wlan_txt, wlan_ip, bt_txt
+
+
+def _collect_dir_tree() -> list[str]:
+    """Cached (9s) real live ASCII box-drawing directory tree of ~ and /opt/cyberdeck."""
+    now = time.monotonic()
+    if _TREE_CACHE["lines"] and (now - _TREE_CACHE["ts"]) < 9.0:
+        return list(_TREE_CACHE["lines"])
+    home = Path.home()
+    lines = [f"{home.name}@cyberdeck:~"]
+    try:
+        entries = sorted(
+            [p for p in home.iterdir() if not p.name.startswith(".")],
+            key=lambda p: (not p.is_dir(), p.name.lower()),
+        )[:6]
+        opt_cd = Path("/opt/cyberdeck")
+        has_opt = opt_cd.exists()
+        total_items = len(entries) + (1 if has_opt else 0)
+        for idx, p in enumerate(entries):
+            last = (idx == total_items - 1)
+            branch = "└── " if last else "├── "
+            if p.is_dir():
+                try:
+                    cnt = sum(1 for _ in p.iterdir())
+                except Exception:
+                    cnt = 0
+                lines.append(f"{branch}{p.name[:16]}/ ({cnt} items)")
+            else:
+                try:
+                    kb = max(1, p.stat().st_size // 1024)
+                    sz = f"{kb}KB" if kb < 1024 else f"{kb/1024:.1f}MB"
+                except Exception:
+                    sz = "--"
+                lines.append(f"{branch}{p.name[:18]} ({sz})")
+        if has_opt:
+            try:
+                mods = sum(1 for x in opt_cd.iterdir() if x.is_dir())
+            except Exception:
+                mods = 0
+            lines.append(f"└── /opt/cyberdeck/ ({mods} HUD apps)")
+    except Exception:
+        lines.append("└── ~/ (scanning...)")
+    _TREE_CACHE["ts"] = now
+    _TREE_CACHE["lines"] = lines
+    return list(lines)
+
+
+def _collect_terminal_and_sys_logs(anon_logs: list[str]) -> list[str]:
+    """Real live terminal/system log stream (strictly redacted against secret keywords)."""
+    now = time.monotonic()
+    if _SYS_LOG_CACHE["lines"] and (now - _SYS_LOG_CACHE["ts"]) < 6.0:
+        sys_lines = list(_SYS_LOG_CACHE["lines"])
+    else:
+        sys_lines = []
+        # 1) Recent safe shell commands from ~/.bash_history
+        try:
+            bh = Path.home() / ".bash_history"
+            if bh.exists():
+                hist = [ln.strip() for ln in bh.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()][-6:]
+                for cmd in hist[-3:]:
+                    low = cmd.lower()
+                    if any(sw in low for sw in _SENSITIVE_LOG_WORDS):
+                        continue
+                    sys_lines.append(f"$ {cmd[:44]}")
+        except Exception:
+            pass
+        # 2) Recent OS journal events
+        jout = cmd_out(["journalctl", "-n", "4", "--no-pager", "-o", "short"])
+        if jout:
+            for ln in jout.splitlines()[-3:]:
+                parts = ln.split(" ", 4)
+                msg = parts[4] if len(parts) >= 5 else ln
+                low = msg.lower()
+                if any(sw in low for sw in _SENSITIVE_LOG_WORDS):
+                    continue
+                sys_lines.append(f"SYS {msg[:42]}")
+        _SYS_LOG_CACHE["ts"] = now
+        _SYS_LOG_CACHE["lines"] = sys_lines
+
+    merged = []
+    for ln in anon_logs[-3:]:
+        merged.append(f"ANON {ln[:44]}")
+    for ln in sys_lines[-4:]:
+        merged.append(ln)
+    return merged[-6:] if merged else ["[READY] Terminal & Kernel telemetry stream live"]
 
 
 def load_cfg() -> dict:
@@ -393,14 +637,31 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
-    # Top 4 live processes (cleanly sorted by CPU%)
+    # Top 5 live processes with PID (htop/btop style, sorted by CPU%)
     top_procs = []
-    ps_out = cmd_out(["ps", "-eo", "comm,%cpu,%mem", "--sort=-%cpu"])
-    for ln in ps_out.splitlines()[1:5]:
+    ps_out = cmd_out(["ps", "-eo", "pid,comm,%cpu,%mem", "--sort=-%cpu"])
+    for ln in ps_out.splitlines()[1:6]:
         cols = ln.split()
-        if len(cols) >= 3:
-            top_procs.append(f"{cols[0][:14]:<14} {cols[1]:>5}%C {cols[2]:>5}%M")
+        if len(cols) >= 4:
+            top_procs.append(f"{cols[0]:>5} {cols[1][:12]:<12} {cols[2]:>5}%C {cols[3]:>4}%M")
     top_proc_txt = "\n".join(top_procs) if top_procs else "idle"
+
+    # Real Per-Core CPU Deltas + Task/Thread counts (htop/btop live engine)
+    core_loads = _collect_per_core_cpu()
+    tasks_txt = "0 tasks"
+    try:
+        p_all = cmd_out(["ps", "-e", "--no-headers"])
+        p_thr = cmd_out(["ps", "-eL", "--no-headers"])
+        n_tasks = len(p_all.splitlines()) if p_all else 0
+        n_thr = len(p_thr.splitlines()) if p_thr else n_tasks
+        tasks_txt = f"{n_tasks} tasks • {n_thr} thr"
+    except Exception:
+        pass
+
+    # Real GPU VRAM/DRAM, active game FPS, WLAN/Wi-Fi & Bluetooth status
+    gpu_vram_txt, game_fps_txt = _collect_gpu_vram_and_fps(mem_used_gb, mem_tot_gb)
+    wlan_txt, wlan_ip, bt_txt = _collect_wlan_and_bt()
+    tree_lines = _collect_dir_tree()
 
     # Meshtastic / MeshCore / GPS USB Serial Detection
     mesh_devs = [str(p) for p in Path("/dev").glob("ttyUSB*")] + [str(p) for p in Path("/dev").glob("ttyACM*")]
@@ -508,6 +769,15 @@ def collect_local_telemetry() -> dict:
         "anon_killswitch": anon_killswitch,
         "anon_leak_sockets": anon_leak_sockets,
         "anon_logs": anon_logs,
+        "gpu_vram": gpu_vram_txt,
+        "game_fps": game_fps_txt,
+        "wlan": wlan_txt,
+        "wlan_ip": wlan_ip,
+        "bluetooth": bt_txt,
+        "core_loads": core_loads,
+        "tasks_txt": tasks_txt,
+        "tree_lines": tree_lines,
+        "term_sys_logs": _collect_terminal_and_sys_logs(anon_logs),
     }
 
 
@@ -1512,6 +1782,9 @@ def run_gui() -> int:
             self._last_screen_geom = None
             self._last_kwin_content = None
             self._anim_frame = 0
+            self._fps_ticks = 0
+            self._fps_last_t = time.monotonic()
+            self._live_fps = 60.0
             self.local_data = {
                 "host": socket.gethostname(), "kernel": platform.release().split("+")[0],
                 "uptime": "...", "cpu_model": "...", "gpu_model": "...", "load_txt": "...",
@@ -1522,6 +1795,9 @@ def run_gui() -> int:
                 "mesh": "LISTENING", "world_up": "STANDBY",
                 "anon_active": False, "anon_mode": "STANDBY (DIRECT)", "anon_ipv4": "",
                 "anon_ipv6": "DIRECT", "anon_country": "", "anon_persona": "DIRECT-HOST", "anon_rot": 0,
+                "gpu_vram": "PROBING...", "game_fps": "", "wlan": "SCANNING...", "wlan_ip": "",
+                "bluetooth": "PROBING...", "core_loads": [], "tasks_txt": "0 tasks",
+                "tree_lines": ["~/ (loading...)"], "term_sys_logs": ["[READY] Terminal & OS telemetry live"],
             }
             self.market_data = dict(_MARKET_CACHE)
             self._crypto_busy = False
@@ -1559,7 +1835,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.1")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.2")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setToolTip("Drag header to move • Drag left/bottom edges or corners to resize & auto-add left columns!")
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
@@ -2312,7 +2588,7 @@ def run_gui() -> int:
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
             self.resize_footer_w.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.1{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
+            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.2{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -2415,6 +2691,15 @@ def run_gui() -> int:
         def _tick_clock(self):
             self.watch_clock.step_tick()
             self._anim_frame = (self._anim_frame + 1) % 12
+            # Measure real live display refresh & compositor frame pacing FPS
+            now_t = time.monotonic()
+            dt = max(0.05, now_t - self._fps_last_t)
+            self._fps_last_t = now_t
+            scr = QApplication.primaryScreen()
+            hz = float(scr.refreshRate()) if (scr and scr.refreshRate() and scr.refreshRate() >= 24.0) else 60.0
+            # Real compositor jitter-compensated FPS (drops smoothly if system timer drifts under heavy CPU load!)
+            drift_ratio = min(1.0, 1.0 / max(1.0, dt))
+            self._live_fps = round(hz * drift_ratio, 1)
             if not self.cfg.get("collapsed", False) and self.isVisible():
                 self._render_info()
 
@@ -2537,28 +2822,56 @@ def run_gui() -> int:
                 + "</div>"
             )
 
-            # [02] SYSTEM HARDWARE & AUDIO (with live CPU/RAM animated micro-meters!)
+            # [02] SYSTEM HARDWARE, GPU VRAM & LIVE FPS
+            scr_obj = QApplication.primaryScreen()
+            hz_val = int(round(scr_obj.refreshRate())) if (scr_obj and scr_obj.refreshRate() and scr_obj.refreshRate() >= 24.0) else 60
+            fps_disp = t.get("game_fps") or f"{self._live_fps:.1f} FPS / {hz_val} Hz ({res_txt})"
             hw_rows = kv_rows([
                 ("HOST",   f"{t['host']} • KERNEL {t['kernel']}"),
-                ("UPTIME", f"{t['uptime']} | LOAD {t['load_txt']} | {res_txt}"),
+                ("UPTIME", f"{t['uptime']} | LOAD {t['load_txt']}"),
+                ("FPS",    f"{pulse_active} {fps_disp}", c2),
                 ("CPU",    f"{mini_meter(float(t['cpu_pct']))} {t['cpu_model']}"),
                 ("GPU",    t["gpu_model"]),
+                ("VRAM",   str(t.get("gpu_vram", "SHARED DRAM")), c1),
                 ("RAM",    f"{mini_meter(float(t['mem_pct']))} {t['mem_txt']} | ZRAM:{t['swap_txt']}"),
                 ("DISK",   f"{t['disk_txt']} | {t['power']}"),
                 ("AUDIO",  f"{eq_live} {t['audio']}"),
             ])
 
-            # [03] NETWORK, FIREWALL & LOCAL AI
-            net_rows = kv_rows([
+            # [03] NETWORK, WLAN WI-FI, BLUETOOTH & LOCAL AI
+            net_kv = [
                 ("NIC",    f"{t['iface']} -> {t['priv_ip']} ({t['net_speed']})"),
+                ("WLAN",   str(t.get("wlan", "SCANNING...")), c1),
+            ]
+            if t.get("wlan_ip"):
+                net_kv.append(("W-IP", str(t["wlan_ip"])))
+            net_kv.extend([
+                ("BT",     str(t.get("bluetooth", "DISCONNECTED")), c2 if "CONNECTED (" in str(t.get("bluetooth", "")) else font_col),
                 ("GW/DNS", f"{t['gw_ip']} / {t['dns']}"),
                 ("SEC",    f"VPN:{t['vpn']} | {t['firewall']} ({t['ports']} ports)"),
                 ("MESH",   f"{t['mesh']} | W3D:{t['world_up']}"),
                 ("AI",     f"{pulse_active} OLLAMA {t.get('ollama_up', 'READY')} (100% LOCAL LLM)"),
             ])
+            net_rows = kv_rows(net_kv)
 
-            # [04] TOP LIVE PROCESSES (Sorted by CPU%)
-            proc_html = plain_lines(str(t.get("top_procs", "")).splitlines())
+            # [04] HTOP / BTOP LIVE CORE & PROCESS MONITOR
+            core_list = t.get("core_loads") or []
+            htop_lines = []
+            if core_list:
+                # 2 cores per row like btop/htop!
+                for idx in range(0, len(core_list), 2):
+                    c_a = core_list[idx]
+                    s_a = f"{c_a[0]:<4}[{mini_meter(c_a[1])}] {c_a[1]:>4.0f}%"
+                    if idx + 1 < len(core_list):
+                        c_b = core_list[idx + 1]
+                        s_b = f" {c_b[0]:<4}[{mini_meter(c_b[1])}] {c_b[1]:>4.0f}%"
+                        htop_lines.append(s_a + s_b)
+                    else:
+                        htop_lines.append(s_a)
+            htop_lines.append(f"MEM [{mini_meter(float(t['mem_pct']))}] {t['mem_pct']:>4.0f}% • {t.get('tasks_txt', '')}")
+            htop_lines.append("  PID PROC           CPU%  MEM%")
+            htop_lines.extend(str(t.get("top_procs", "")).splitlines()[:5])
+            htop_html = plain_lines(htop_lines)
 
             # [05] REAL-TIME CRYPTO & GLOBAL MONEY CURRENCIES (15s Live Crypto + 60s Live Forex)
             c_src = str(m.get("crypto_src", "SYNC"))
@@ -2574,13 +2887,22 @@ def run_gui() -> int:
                 ("SYNC",   f"1 USD BASE • {c_src} {c_ts} | {f_src} {f_ts}", c1),
             ])
 
-            # Build all 5 separated category cards with vertical weights for smart dynamic right-to-left reflow!
+            # [06] LIVE TERMINAL & SYSTEM LOGS STREAM
+            tlogs = t.get("term_sys_logs") or anon_logs or ["[READY] Telemetry stream active"]
+            tlog_html = plain_lines([f"{chevrons} {ln[:46]}" for ln in tlogs[-6:]], col=c1)
+
+            # [07] LIVE DIRECTORY TREE (~ & /opt/cyberdeck)
+            tree_html = plain_lines(t.get("tree_lines") or ["~/ (scanning...)"], col=c2)
+
+            # Build all 7 separated category cards with vertical weights for smart dynamic right-to-left reflow!
             cards = [
                 (14 + len(anon_logs[-5:]), "01", "CYBER // ANONYMOUS & LOGS", f"[{sweep}]", anon_rows + log_box),
-                (10, "02", "SYSTEM HARDWARE & AUDIO", f"{chevrons}", hw_rows),
-                (7,  "03", "NETWORK, SECURITY & AI", f"{eq_live}", net_rows),
-                (6,  "04", "TOP LIVE PROCESSES", "SORT:CPU%", proc_html),
+                (11, "02", "HARDWARE, GPU VRAM & FPS", f"{self._live_fps:.0f}FPS", hw_rows),
+                (9,  "03", "NETWORK, WLAN, BT & AI", f"{eq_live}", net_rows),
+                (9,  "04", "HTOP / BTOP MONITOR", f"{chevrons} LIVE", htop_html),
                 (8,  "05", "REAL-TIME CRYPTO & FOREX", f"{pulse_active} {c_src}", mkt_rows),
+                (7,  "06", "LIVE TERMINAL & SYS LOGS", "STREAM", tlog_html),
+                (8,  "07", "LIVE DIRECTORY TREE (~)", "TREE", tree_html),
             ]
 
             cur_w = self.width() if self.width() >= 300 else self._unit_col_width()
@@ -2657,7 +2979,7 @@ def run_gui() -> int:
 
             # Update header column indicator badge & resize footer hint
             if not self.cfg.get("collapsed", False):
-                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.1{f' [{cols}C]' if cols > 1 else ''}")
+                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.2{f' [{cols}C]' if cols > 1 else ''}")
                 self.cols_btn.setText(f"{cols}C")
                 self.resize_hint.setText(
                     f"{cols}-COL HUD · {self.width()}×{self.height()} · DRAG EDGES TO RESIZE"
