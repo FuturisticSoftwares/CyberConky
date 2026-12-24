@@ -49,11 +49,13 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
 ANON_LOG_PATH = Path("/run/cyber-anonymous/activity.log")
+REAL_ORIGIN_PATH = Path("/run/cyber-anonymous/real_origin.json")
+SHIELDED_IPS_PATH = Path("/run/cyber-anonymous/shielded_ips.json")
 VPN_STATE_PATH = Path("/run/cyberdeck-vpn/status.json")
 VPN_LOG_PATH = Path("/run/cyberdeck-vpn/events.log")
 LOG_PATH = Path.home() / ".cache" / "cyberconky.log"
@@ -170,16 +172,77 @@ _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_RE = re.compile(r"\b[0-9a-fA-F:]{6,39}\b")
 
 
-def _mask_public_ips(text: str) -> str:
-    """STRICT PRIVACY MASK: Replace ALL public/real IPv4 & IPv6 addresses in live logs with 'YOUR IP'."""
+_REAL_ORIGIN_MEM = {"ipv4": "", "ipv6": "", "isp": "", "org": ""}
+
+
+def _load_real_origin_and_shielded() -> tuple[set[str], list[str], set[str]]:
+    """Load real machine WAN IP/ISP (to redact as YOUR IP / YOUR ISP) & verified proxified/Tor/VPN IPs (to display!)."""
+    real_ips: set[str] = set()
+    real_isps: list[str] = []
+    shielded: set[str] = set()
+
+    for k in ("ipv4", "ipv6"):
+        if _REAL_ORIGIN_MEM.get(k):
+            real_ips.add(_REAL_ORIGIN_MEM[k])
+    for k in ("isp", "org"):
+        v = str(_REAL_ORIGIN_MEM.get(k) or "").strip()
+        if len(v) >= 4 and v.upper() not in ("DIRECT", "DIRECT ISP", "UNKNOWN", "ISP"):
+            real_isps.append(v)
+
+    try:
+        if REAL_ORIGIN_PATH.exists():
+            rd = json.loads(REAL_ORIGIN_PATH.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(rd, dict):
+                for k in ("ipv4", "ipv6"):
+                    v = str(rd.get(k) or "").strip()
+                    if v:
+                        real_ips.add(v)
+                        _REAL_ORIGIN_MEM[k] = v
+                for k in ("isp", "org"):
+                    v = str(rd.get(k) or "").strip()
+                    if len(v) >= 4 and v.upper() not in ("DIRECT", "DIRECT ISP", "UNKNOWN", "ISP"):
+                        if v not in real_isps:
+                            real_isps.append(v)
+                        _REAL_ORIGIN_MEM[k] = v
+    except Exception:
+        pass
+
+    try:
+        if SHIELDED_IPS_PATH.exists():
+            arr = json.loads(SHIELDED_IPS_PATH.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(arr, list):
+                shielded.update(str(x).strip() for x in arr if str(x).strip())
+    except Exception:
+        pass
+    # Real origin NEVER belongs in shielded set
+    shielded.difference_update(real_ips)
+    return real_ips, real_isps, shielded
+
+
+def _mask_public_ips(text: str, allow_proxified: bool = True, shield_active: bool = False) -> str:
+    """
+    SELECTIVE ZERO-LEAK PRIVACY MASK:
+      • ALWAYS masks your machine's REAL WAN IPv4/IPv6 -> 'YOUR IP' & REAL ISP -> 'YOUR ISP'
+      • DISPLAYS ALL PROXIFIED IPs IN FULL (Tor Guard/Middle/Exit, Residential/Public Proxies, WireGuard/CloudWARP/OpenVPN)!
+      • Fail-closed guard: when shield is OFF and real_origin hasn't been captured yet, unknown public IPs mask to 'YOUR IP'.
+    """
     if not text:
         return text
+    real_ips, real_isps, shielded = _load_real_origin_and_shielded()
+    out = str(text)
+
+    for isp_str in real_isps:
+        out = re.sub(re.escape(isp_str), "YOUR ISP", out, flags=re.IGNORECASE)
 
     def _sub_v4(m):
         s = m.group(0)
         try:
             ip = ipaddress.ip_address(s)
             if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+                return s
+            if s in real_ips:
+                return "YOUR IP"
+            if allow_proxified and (s in shielded or shield_active or bool(real_ips)):
                 return s
             return "YOUR IP"
         except Exception:
@@ -193,11 +256,15 @@ def _mask_public_ips(text: str) -> str:
             ip = ipaddress.ip_address(s)
             if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
                 return s
+            if str(ip) in real_ips or s in real_ips:
+                return "YOUR IP"
+            if allow_proxified and (str(ip) in shielded or s in shielded or shield_active or bool(real_ips)):
+                return s
             return "YOUR IP"
         except Exception:
             return s
 
-    out = _IPV4_RE.sub(_sub_v4, str(text))
+    out = _IPV4_RE.sub(_sub_v4, out)
     return _IPV6_RE.sub(_sub_v6, out)
 
 
@@ -366,12 +433,12 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
         tun_on = False
         tun_txt = "STANDBY (SSH/SOCKS/TOR)"
 
-    # Live VPN events log
+    # Live VPN events log (preserves proxified WireGuard/CloudWARP/OpenVPN exit IPs, masks ONLY Real IP/ISP!)
     vpn_events = []
     try:
         if VPN_LOG_PATH.exists():
             vpn_events = [
-                _mask_public_ips(ln.strip())
+                _mask_public_ips(ln.strip(), allow_proxified=True, shield_active=True)
                 for ln in VPN_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
                 if ln.strip()
             ][-8:]
@@ -604,8 +671,16 @@ def _collect_dir_tree() -> list[str]:
     return list(lines)
 
 
-def _collect_terminal_and_sys_logs(anon_logs: list[str], vpn_logs: list[str] | None = None) -> list[str]:
-    """Real live terminal/identity/VPN/system log stream — STRICTLY redacts secrets & masks ALL public IPs as 'YOUR IP'."""
+def _collect_terminal_and_sys_logs(
+    anon_logs: list[str],
+    vpn_logs: list[str] | None = None,
+    live_headers: list[str] | None = None,
+    shield_active: bool = False,
+) -> list[str]:
+    """
+    Rich live Terminal, Tor Circuit, Proxified Exit IP, Residential Proxy, VPN/CloudWARP & System log stream.
+    Displays ALL proxified/Tor/VPN/Tunnel IPs in full while STRICTLY masking ONLY real machine IP -> 'YOUR IP' & real ISP -> 'YOUR ISP'!
+    """
     now = time.monotonic()
     if _SYS_LOG_CACHE["lines"] and (now - _SYS_LOG_CACHE["ts"]) < 6.0:
         sys_lines = list(_SYS_LOG_CACHE["lines"])
@@ -620,7 +695,7 @@ def _collect_terminal_and_sys_logs(anon_logs: list[str], vpn_logs: list[str] | N
                     low = cmd.lower()
                     if any(sw in low for sw in _SENSITIVE_LOG_WORDS):
                         continue
-                    sys_lines.append(f"$ {_mask_public_ips(cmd)[:48]}")
+                    sys_lines.append(f"$   {_mask_public_ips(cmd, allow_proxified=True, shield_active=shield_active)[:56]}")
         except Exception:
             pass
         # 2) Recent OS journal events
@@ -632,19 +707,26 @@ def _collect_terminal_and_sys_logs(anon_logs: list[str], vpn_logs: list[str] | N
                 low = msg.lower()
                 if any(sw in low for sw in _SENSITIVE_LOG_WORDS):
                     continue
-                sys_lines.append(f"SYS {_mask_public_ips(msg)[:46]}")
+                sys_lines.append(f"SYS {_mask_public_ips(msg, allow_proxified=True, shield_active=shield_active)[:56]}")
         _SYS_LOG_CACHE["ts"] = now
         _SYS_LOG_CACHE["lines"] = sys_lines
 
-    # Prioritize ALL real-time Cyber Anonymous identity-switch happenings + VPN/Tunnel events first!
     merged = []
-    for ln in (anon_logs or [])[-6:]:
-        merged.append(f"ID  {_mask_public_ips(ln)[:52]}")
-    for ln in (vpn_logs or [])[-3:]:
-        merged.append(f"VPN {_mask_public_ips(ln)[:52]}")
+    # 1) Real-time active Proxified Connection / Tor Circuit / Proxy Chain telemetry lines at top
+    for ln in (live_headers or [])[:4]:
+        merged.append(_mask_public_ips(ln, allow_proxified=True, shield_active=shield_active)[:62])
+    # 2) Full step-by-step Cyber Anonymous Mode identity/circuit/proxy switch events
+    for ln in (anon_logs or [])[-7:]:
+        clean = _mask_public_ips(ln, allow_proxified=True, shield_active=shield_active)
+        tag = "CIR" if "CIRCUIT" in clean else ("PRX" if "PROXY" in clean or "RELAY" in clean else "ID ")
+        merged.append(f"{tag} {clean[:58]}")
+    # 3) WireGuard / CloudWARP / Cloudflare Tunnel / OpenVPN / SSH tunnel events
+    for ln in (vpn_logs or [])[-4:]:
+        merged.append(f"VPN {_mask_public_ips(ln, allow_proxified=True, shield_active=True)[:58]}")
+    # 4) Safe shell & system logs
     for ln in sys_lines[-2:]:
-        merged.append(_mask_public_ips(ln)[:54])
-    return merged[-8:] if merged else ["[READY] Identity, VPN & Terminal telemetry live (YOUR IP masked)"]
+        merged.append(_mask_public_ips(ln, allow_proxified=True, shield_active=shield_active)[:60])
+    return merged[-12:] if merged else ["[READY] Proxified IP, Tor Circuit, VPN & Identity Logs Live (YOUR IP Protected)"]
 
 
 def load_cfg() -> dict:
@@ -941,6 +1023,9 @@ def collect_local_telemetry() -> dict:
     anon_rot = 0
     anon_killswitch = "STANDBY"
     anon_leak_sockets = 0
+    anon_circuit_path = "DIRECT"
+    anon_relay_final_ip = ""
+    anon_relay_kind = ""
     anon_logs = []
     try:
         if ANON_STATE_PATH.exists():
@@ -956,6 +1041,9 @@ def collect_local_telemetry() -> dict:
             anon_slot_label = str(ad.get("identity_label", f"ID-0{ad.get('identity_slot', 1)}") or "ID-01")
             anon_policy = str(ad.get("policy", "social") or "social").upper()
             anon_relay = str(ad.get("relay_chain", "TOR-ONLY" if anon_active else "OFF") or "TOR-ONLY")
+            anon_relay_final_ip = str(ad.get("relay_final_ip", "") or "")
+            anon_relay_kind = str(ad.get("relay_kind", "") or "")
+            anon_circuit_path = str(ad.get("circuit_path", "DIRECT") or "DIRECT")
             anon_dns = str(ad.get("dns_shield") or ("127.0.0.1:5353 (+i)" if anon_active else "SYSTEM DHCP"))
             anon_webrtc = "DROP+GEO" if anon_active else "SAFE"
             anon_host = str(ad.get("hostname", socket.gethostname()) or socket.gethostname())
@@ -966,12 +1054,12 @@ def collect_local_telemetry() -> dict:
             anon_leak_sockets = int(ad.get("direct_leak_sockets", 0) or 0)
             rlogs = ad.get("recent_logs")
             if isinstance(rlogs, list) and rlogs:
-                anon_logs = [_mask_public_ips(str(x).strip()) for x in rlogs[-8:] if str(x).strip()]
+                anon_logs = [_mask_public_ips(str(x).strip(), allow_proxified=True, shield_active=anon_active) for x in rlogs[-12:] if str(x).strip()]
             elif ad.get("last_log"):
-                anon_logs = [_mask_public_ips(str(ad.get("last_log")).strip())]
+                anon_logs = [_mask_public_ips(str(ad.get("last_log")).strip(), allow_proxified=True, shield_active=anon_active)]
         if not anon_logs and ANON_LOG_PATH.exists():
-            lines = [_mask_public_ips(ln.strip()) for ln in ANON_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-            anon_logs = lines[-8:]
+            lines = [_mask_public_ips(ln.strip(), allow_proxified=True, shield_active=anon_active) for ln in ANON_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            anon_logs = lines[-12:]
     except Exception:
         pass
 
@@ -979,6 +1067,25 @@ def collect_local_telemetry() -> dict:
     vpn_info = _collect_vpn_and_tunnels(anon_active)
     vpn = vpn_info["summary"]
 
+    # Build real-time live proxified connection header lines for TERMINAL LOGS (LIVE)
+    live_conn_headers = []
+    if anon_active:
+        if anon_circuit_path and anon_circuit_path not in ("DIRECT", "BUILDING..."):
+            live_conn_headers.append(f"CIR TOR CIRCUIT -> {anon_circuit_path}")
+        if anon_ipv4 and anon_ipv4 not in ("OFFLINE", "RESOLVING"):
+            live_conn_headers.append(f"EXI TOR EXIT -> {anon_ipv4} ({anon_country or anon_cc_pref} | {anon_isp[:16]})")
+        if anon_relay_final_ip or ("->" in anon_relay and "TOR-ONLY" not in anon_relay):
+            live_conn_headers.append(f"PRX {anon_relay_kind or 'RELAY'} -> {anon_relay}")
+    if vpn_info.get("wg_on"):
+        live_conn_headers.append(f"VPN WIREGUARD -> {vpn_info.get('wg_txt')}")
+    if vpn_info.get("warp_on"):
+        live_conn_headers.append(f"VPN CLOUDWARP -> {vpn_info.get('warp_txt')}")
+    if vpn_info.get("cf_on"):
+        live_conn_headers.append(f"VPN CF-TUNNEL -> {vpn_info.get('cf_txt')}")
+    if vpn_info.get("ovpn_on"):
+        live_conn_headers.append(f"VPN OPENVPN   -> {vpn_info.get('ovpn_txt')}")
+
+    any_shield_on = anon_active or bool(vpn_info.get("any_active"))
     kern = platform.release().split("+")[0]
 
     return {
@@ -1031,6 +1138,8 @@ def collect_local_telemetry() -> dict:
         "anon_rot": anon_rot,
         "anon_killswitch": anon_killswitch,
         "anon_leak_sockets": anon_leak_sockets,
+        "anon_circuit_path": anon_circuit_path,
+        "anon_relay_final_ip": anon_relay_final_ip,
         "anon_logs": anon_logs,
         "gpu_vram": gpu_vram_txt,
         "game_fps": game_fps_txt,
@@ -1040,7 +1149,9 @@ def collect_local_telemetry() -> dict:
         "core_loads": core_loads,
         "tasks_txt": tasks_txt,
         "tree_lines": tree_lines,
-        "term_sys_logs": _collect_terminal_and_sys_logs(anon_logs, vpn_info.get("events") or []),
+        "term_sys_logs": _collect_terminal_and_sys_logs(
+            anon_logs, vpn_info.get("events") or [], live_conn_headers, shield_active=any_shield_on
+        ),
     }
 
 
@@ -1236,6 +1347,18 @@ def fetch_network_and_markets() -> dict:
                     _MARKET_CACHE["pub_ip"] = str(d.get("ip", "N/A"))
                     _MARKET_CACHE["geo"] = f"{city}, {cc} ({lat:.2f}, {lon:.2f})"
                     _MARKET_CACHE["isp"] = str((d.get("connection", {}) or {}).get("isp", "ISP"))[:20]
+                # Remember real WAN IP/ISP strictly in memory when NO VPN/WARP/Tor is active so logs always mask real IP/ISP!
+                try:
+                    has_vpn_if = any(
+                        p.name.startswith(("wg", "tun", "tap", "tailscale", "cloudwarp")) or p.name == "CloudflareWARP"
+                        for p in Path("/sys/class/net").iterdir()
+                    )
+                except Exception:
+                    has_vpn_if = False
+                if not has_vpn_if:
+                    _REAL_ORIGIN_MEM["ipv4"] = str(d.get("ip", "")).strip()
+                    _REAL_ORIGIN_MEM["isp"] = str((d.get("connection", {}) or {}).get("isp", "")).strip()
+                    _REAL_ORIGIN_MEM["org"] = str((d.get("connection", {}) or {}).get("org", "")).strip()
         except Exception:
             pass
 
@@ -2107,7 +2230,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.3")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.4")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setToolTip("Drag header to move • Drag left/bottom edges or corners to resize & auto-add left columns!")
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
@@ -2866,7 +2989,7 @@ def run_gui() -> int:
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
             self.resize_footer_w.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.3{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
+            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.4{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -3119,18 +3242,24 @@ def run_gui() -> int:
                 col = _heat_color(p)
                 return f"<span style='color:{col};'>{'|' * fill}</span><span style='color:rgba(148,163,184,115);'>{'.' * (width - fill)}</span>"
 
-            # [01] CYBER // ANONYMOUS SHIELD — Dedicated Identity & Fail-Closed Tor Card
+            # [01] CYBER // ANONYMOUS SHIELD — Dedicated Identity, Live Tor Circuit & Fail-Closed Tor Card
             ks_badge = f"{t.get('anon_killswitch', 'FAIL-CLOSED')} ({t.get('anon_leak_sockets', 0)} leaks)" if anon_on else "STANDBY (DIRECT)"
-            anon_rows = kv_rows([
+            circ_disp = str(t.get("anon_circuit_path", "DIRECT") or "DIRECT")
+            anon_kv = [
                 ("STATE",   f"{anon_dot} {t.get('anon_mode', 'STANDBY // DIRECT')}", anon_col),
                 ("KILL-SW", ks_badge, c2 if anon_on else "#ffd166"),
                 ("EXIT",    f"{live_ip}{tor_tag} [{t.get('anon_cc_pref', 'AUTO')}]", c1),
                 ("LOC",     f"{live_geo} | {live_isp[:18]}"),
+            ]
+            if anon_on and circ_disp not in ("DIRECT", ""):
+                anon_kv.append(("CIRCUIT", circ_disp[:42], c1))
+            anon_kv.extend([
                 ("SLOT",    f"{t.get('anon_slot_label', 'ID-01')} | {t.get('anon_policy', 'SOCIAL')}"),
                 ("SHIELD",  f"IPv6:{'DROP' if anon_on else 'STD'} | DNS:{t.get('anon_dns', 'DHCP')[:18]} | {t.get('anon_webrtc', 'SAFE')}"),
-                ("RELAY",   str(t.get("anon_relay", "TOR-ONLY"))[:38]),
+                ("RELAY",   str(t.get("anon_relay", "TOR-ONLY"))[:42]),
                 ("ID/FP",   f"{t.get('anon_persona', 'DIRECT')} @ {t.get('anon_host', t['host'])[:14]} | FP:{t.get('anon_fp', 'NATIVE')[:8]} | ROT:{t.get('anon_rot', 0)}"),
             ])
+            anon_rows = kv_rows(anon_kv)
 
             # [02] VPN, WIREGUARD, CLOUDWARP & TUNNELS — Dedicated Real-Time Tunnel Card
             vpn_any = bool(vi.get("any_active"))
@@ -3201,14 +3330,26 @@ def run_gui() -> int:
             btop_parts.append("<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:2px;'>" + "".join(proc_trs) + "</table>")
             btop_html = "".join(btop_parts)
 
-            # [04] TERMINAL LOGS (LIVE) — ALL Identity Switch Happenings + VPN/Tunnel Events + Safe Shell (100% YOUR IP Masked!)
-            tlogs = [_mask_public_ips(x) for x in (t.get("term_sys_logs") or anon_logs or ["[READY] Identity & Terminal logs live (YOUR IP masked)"])]
+            # [04] TERMINAL LOGS (LIVE) — ALL Proxified/Tor/Circuit/Proxy/VPN/Identity Logs (ONLY Real IP & Real ISP Masked!)
+            tlogs = [
+                _mask_public_ips(x, allow_proxified=True, shield_active=shielded)
+                for x in (t.get("term_sys_logs") or anon_logs or ["[READY] Proxified IP, Tor Circuit & Identity logs live (YOUR IP safe)"])
+            ]
             tlog_lines_html = []
-            for ln in tlogs[-8:]:
-                lcol = c2 if ln.startswith("ID ") else ("#c58aff" if ln.startswith("VPN ") else c1)
+            for ln in tlogs[-12:]:
+                if ln.startswith(("CIR ", "EXI ")):
+                    lcol = c1
+                elif ln.startswith("PRX "):
+                    lcol = "#f5c542"
+                elif ln.startswith("ID "):
+                    lcol = c2
+                elif ln.startswith("VPN "):
+                    lcol = "#c58aff"
+                else:
+                    lcol = font_col
                 tlog_lines_html.append(
                     f"<p style='margin:0 2px 1px 2px;color:{lcol};font-size:{max(8, fs - 1)}px;'>"
-                    f"{chevrons} {html.escape(ln[:54])}</p>"
+                    f"{chevrons} {html.escape(ln[:62])}</p>"
                 )
             tlog_html = "".join(tlog_lines_html)
 
@@ -3265,7 +3406,7 @@ def run_gui() -> int:
                 (11, "01", "CYBER // ANONYMOUS SHIELD", f"[{sweep}]", anon_rows, c2),
                 (9,  "02", "VPN • WIREGUARD • CLOUDWARP", f"[{vi.get('summary', 'STANDBY')}]", vpn_rows, "#c58aff"),
                 (12, "03", "BTOP // HTOP LIVE MONITOR", f"{chevrons} LIVE", btop_html, c1),
-                (10, "04", "TERMINAL LOGS (LIVE)", "YOUR IP SAFE", tlog_html, "#2ef2a4"),
+                (12, "04", "TERMINAL LOGS (LIVE)", "PROXIES · YOUR IP SAFE", tlog_html, "#2ef2a4"),
                 (10, "05", "HARDWARE, GPU VRAM & FPS", f"{self._live_fps:.0f}FPS", hw_rows, c2),
                 (8,  "06", "NETWORK, WLAN, BT & AI", f"{eq_live}", net_rows, c1),
                 (8,  "07", "REAL-TIME CRYPTO & FOREX", f"{pulse_active} {c_src}", mkt_rows, "#f5c542"),
@@ -3348,7 +3489,7 @@ def run_gui() -> int:
 
             # Update header column indicator badge & resize footer hint
             if not self.cfg.get("collapsed", False):
-                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.3{f' [{cols}C]' if cols > 1 else ''}")
+                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.4{f' [{cols}C]' if cols > 1 else ''}")
                 self.cols_btn.setText(f"{cols}C")
                 self.resize_hint.setText(
                     f"{cols}-COL HUD · {self.width()}×{self.height()} · DRAG EDGES TO RESIZE"
