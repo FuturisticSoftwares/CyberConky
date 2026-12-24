@@ -39,6 +39,11 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import pwd
+except Exception:
+    pwd = None
+
 if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
     # Respect active Wayland or X11 KDE Plasma 6 session natively;
     # only fall back to xcb if WAYLAND_DISPLAY is absent and an X11 socket is live.
@@ -49,7 +54,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -161,12 +166,22 @@ RADIO_STATIONS = [
 
 _PREV_NET = {"rx": 0, "tx": 0, "ts": 0.0}
 _PREV_CPU_CORES: dict[str, tuple[int, int]] = {}
+_PREV_PROC_TICKS: dict[int, tuple[int, float]] = {}
+_UID_NAME_CACHE: dict[int, str] = {}
 _CPU_HIST: deque[float] = deque([0.0] * 20, maxlen=20)
 _RAM_HIST: deque[float] = deque([0.0] * 20, maxlen=20)
 _NET_HIST: deque[float] = deque([0.0] * 20, maxlen=20)
 _STATIC_HW = {"cpu_model": None, "gpu_model": None}
 _TREE_CACHE = {"ts": 0.0, "lines": []}
 _SYS_LOG_CACHE = {"ts": 0.0, "lines": []}
+_SLOW_CACHE = {
+    "route_ts": 0.0, "route": ("OFFLINE", "127.0.0.1", "N/A"),
+    "ufw_ts": 0.0, "ufw": "IPTABLES OK", "ufw_anon": None,
+    "audio_ts": 0.0, "audio": "INIT AUDIO...",
+    "wlan_ts": 0.0, "wlan": ("NO WI-FI ADAPTER (WIRED)", "", "DISCONNECTED / NO ADAPTER"),
+    "warp_ts": 0.0, "warp_st": "", "hub_mtime": 0.0,
+    "nmvpn_ts": 0.0, "nmvpn": "",
+}
 _SENSITIVE_LOG_WORDS = ("password", "passwd", "secret", "token", "api_key", "apikey", "bearer", "private_key", "passphrase")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_RE = re.compile(r"\b[0-9a-fA-F:]{6,39}\b")
@@ -294,16 +309,161 @@ def _iface_ipv4_and_stats(dev: str) -> tuple[str, int, int]:
     return ip4, rx_b, tx_b
 
 
-def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
-    """Real-Time Linux Kernel + Daemon Probe for WireGuard, CloudWARP, Cloudflare Tunnel, OpenVPN, Tailscale & SSH/SOCKS."""
-    # Start with fresh status JSON if cyberdeck-vpn published within 12s, then enrich live from kernel!
+def _uid_to_name(uid: int) -> str:
+    name = _UID_NAME_CACHE.get(uid)
+    if name is not None:
+        return name
+    try:
+        name = pwd.getpwuid(uid).pw_name[:7] if pwd else str(uid)[:7]
+    except Exception:
+        name = str(uid)[:7]
+    _UID_NAME_CACHE[uid] = name
+    return name
+
+
+def _scan_proc_fast(mem_total_kb: int, cores: int) -> tuple[list[tuple[str, str, str, str, str]], str, dict[str, list[str]]]:
+    """
+    Ultra-Fast Zero-Fork Pure-Python Linux /proc Scanner (~2ms, 0 subprocesses!).
+    Replaces `ps -eo`, `ps -e`, `ps -eL` AND all 5 `pgrep` calls in a single pass.
+    Returns: (top_6_procs, tasks_threads_summary, tunnel_cmdlines_by_name)
+    """
+    global _PREV_PROC_TICKS
+    tunnels: dict[str, list[str]] = {
+        "cloudflared": [], "ssh": [], "autossh": [], "chisel": [], "stunnel": [],
+    }
+    if not os.path.isdir("/proc"):
+        return [], "0 tasks", tunnels
+
+    now_ts = time.monotonic()
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        clk_tck = 100.0
+    try:
+        page_kb = max(1, int(os.sysconf("SC_PAGE_SIZE")) // 1024)
+    except Exception:
+        page_kb = 4
+
+    prev_map = _PREV_PROC_TICKS
+    new_map: dict[int, tuple[int, float]] = {}
+    scored: list[tuple[float, float, int, str]] = []
+    n_tasks = 0
+    n_threads = 0
+    max_cpu = float(max(1, cores) * 100.0)
+    mem_den = float(max(1, mem_total_kb))
+    tun_names = ("cloudflared", "ssh", "autossh", "chisel", "stunnel", "stunnel4")
+
+    try:
+        with os.scandir("/proc") as it:
+            for ent in it:
+                nm = ent.name
+                if not nm.isdigit():
+                    continue
+                pid = int(nm)
+                n_tasks += 1
+                try:
+                    with open(f"/proc/{nm}/stat", "r", encoding="utf-8", errors="ignore") as sf:
+                        raw = sf.read()
+                except Exception:
+                    continue
+                lp = raw.find("(")
+                rp = raw.rfind(")")
+                if lp < 0 or rp <= lp:
+                    continue
+                comm = raw[lp + 1:rp]
+                rest = raw[rp + 2:].split()
+                if len(rest) < 22:
+                    continue
+                try:
+                    utime = int(rest[11])
+                    stime = int(rest[12])
+                    nthr = int(rest[17])
+                    rss_pg = int(rest[21])
+                except Exception:
+                    continue
+                n_threads += max(1, nthr)
+                ticks = utime + stime
+                new_map[pid] = (ticks, now_ts)
+
+                prev = prev_map.get(pid)
+                if prev is not None and now_ts > prev[1]:
+                    dt = now_ts - prev[1]
+                    dticks = max(0, ticks - prev[0])
+                    cpu_p = min(max_cpu, ((dticks / clk_tck) / dt) * 100.0)
+                else:
+                    cpu_p = 0.0
+                mem_p = min(100.0, (max(0, rss_pg) * page_kb / mem_den) * 100.0)
+                scored.append((cpu_p, mem_p, pid, comm))
+
+                cl = comm.lower()
+                if cl in tun_names or cl.startswith(("cloudflared", "stunnel")):
+                    try:
+                        with open(f"/proc/{nm}/cmdline", "rb") as cf:
+                            cmd_s = cf.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        cmd_s = comm
+                    key = "stunnel" if cl.startswith("stunnel") else ("cloudflared" if cl.startswith("cloudflared") else cl)
+                    if key in tunnels and cmd_s:
+                        tunnels[key].append(cmd_s)
+    except Exception:
+        pass
+
+    _PREV_PROC_TICKS = new_map
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    top_rows: list[tuple[str, str, str, str, str]] = []
+    for cpu_p, mem_p, pid, comm in scored[:6]:
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+            usr = _uid_to_name(uid)
+        except Exception:
+            usr = "?"
+        top_rows.append((str(pid), usr[:7], f"{cpu_p:.1f}", f"{mem_p:.1f}", comm[:14]))
+
+    return top_rows, f"{n_tasks} tasks • {n_threads} thr", tunnels
+
+
+def _scan_listening_ports_fast() -> tuple[int, set[int]]:
+    """Zero-fork pure-Python listening TCP port reader via /proc/net/tcp & /proc/net/tcp6 (~0.2ms!)."""
+    ports_set: set[int] = set()
+    if os.path.exists("/proc/net/tcp"):
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    next(f, None)
+                    for ln in f:
+                        cols = ln.split()
+                        if len(cols) >= 4 and cols[3] == "0A":
+                            _, hex_p = cols[1].rsplit(":", 1)
+                            ports_set.add(int(hex_p, 16))
+            except Exception:
+                pass
+        return len(ports_set), ports_set
+    # Non-Linux fallback
+    out = cmd_out(["ss", "-lntH"])
+    for ln in out.splitlines():
+        m = re.search(r":(\d+)\s", ln)
+        if m:
+            ports_set.add(int(m.group(1)))
+    return len(ports_set), ports_set
+
+
+def _collect_vpn_and_tunnels(anon_active: bool, tunnel_cmds: dict[str, list[str]] | None = None) -> dict:
+    """Real-Time Zero-Fork Kernel + Cached Daemon Probe for WireGuard, CloudWARP, Cloudflare Tunnel, OpenVPN & SSH/SOCKS."""
+    now = time.monotonic()
     hub_data = {}
+    hub_mtime = 0.0
     try:
         if VPN_STATE_PATH.exists():
+            hub_mtime = VPN_STATE_PATH.stat().st_mtime
+            if hub_mtime != _SLOW_CACHE["hub_mtime"]:
+                _SLOW_CACHE["hub_mtime"] = hub_mtime
+                _SLOW_CACHE["warp_ts"] = 0.0
+                _SLOW_CACHE["route_ts"] = 0.0
             hub_data = json.loads(VPN_STATE_PATH.read_text(encoding="utf-8", errors="ignore"))
     except Exception:
         hub_data = {}
 
+    tcmds = tunnel_cmds or {}
     wg_txt = "STANDBY"
     wg_on = False
     warp_txt = "STANDBY (1.1.1.1)"
@@ -315,7 +475,17 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
     tun_txt = "TOR :9050" if anon_active else "STANDBY"
     tun_on = bool(anon_active)
 
-    # 1) Live Kernel WireGuard & CloudWARP-WG interfaces (/sys/class/net + wg show)
+    def _get_warp_status() -> str:
+        if not shutil.which("warp-cli"):
+            return ""
+        if _SLOW_CACHE["warp_ts"] > 0 and (now - _SLOW_CACHE["warp_ts"]) < 10.0:
+            return str(_SLOW_CACHE["warp_st"])
+        st = cmd_out(["warp-cli", "--accept-tos", "status"])
+        _SLOW_CACHE["warp_ts"] = now
+        _SLOW_CACHE["warp_st"] = st
+        return st
+
+    # 1) Live Kernel WireGuard & CloudWARP-WG interfaces (/sys/class/net)
     wg_devs = []
     cw_wg_dev = ""
     try:
@@ -344,7 +514,7 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
     # 2) Cloudflare WARP (official warp-cli + CloudflareWARP NIC OR native kernel WG-WARP)
     if Path("/sys/class/net/CloudflareWARP").exists():
         ip4, rxb, txb = _iface_ipv4_and_stats("CloudflareWARP")
-        wst = cmd_out(["warp-cli", "--accept-tos", "status"]) if shutil.which("warp-cli") else ""
+        wst = _get_warp_status()
         if "connected" in wst.lower() and "disconnected" not in wst.lower():
             warp_on = True
             warp_txt = f"CONNECTED ({ip4 or '1.1.1.1'} · ↓{_fmt_bytes_short(rxb)} ↑{_fmt_bytes_short(txb)})"
@@ -362,7 +532,7 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
     else:
         st_h = (hub_data.get("cloudwarp") or {}).get("state", "")
         if shutil.which("warp-cli"):
-            wst = cmd_out(["warp-cli", "--accept-tos", "status"])
+            wst = _get_warp_status()
             if "connected" in wst.lower() and "disconnected" not in wst.lower():
                 warp_on = True
                 warp_txt = "CONNECTED (WARP 1.1.1.1)"
@@ -375,23 +545,32 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
         elif st_h:
             warp_txt = st_h
 
-    # 3) Cloudflare Tunnel (cloudflared)
-    cf_pg = cmd_out(["pgrep", "-af", "cloudflared"])
-    if cf_pg:
+    # 3) Cloudflare Tunnel (cloudflared — merges pure /proc scan + hub_data + cloudflared.json PID check!)
+    cf_procs = list(tcmds.get("cloudflared") or [])
+    cf_hub = hub_data.get("cf_tunnel") or {}
+    cf_meta = {}
+    cf_pid_alive = False
+    try:
+        cfp = Path("/run/cyberdeck-vpn/cloudflared.json")
+        if cfp.exists():
+            cf_meta = json.loads(cfp.read_text(encoding="utf-8", errors="ignore"))
+            cpid = int(cf_meta.get("pid") or 0)
+            if cpid > 1 and Path(f"/proc/{cpid}").exists():
+                cf_pid_alive = True
+    except Exception:
+        cf_meta = {}
+
+    if cf_procs or cf_pid_alive or (cf_hub.get("active") and (time.time() - hub_mtime) < 25.0):
         cf_on = True
-        cf_url = ""
-        try:
-            cfp = Path("/run/cyberdeck-vpn/cloudflared.json")
-            if cfp.exists():
-                cfd = json.loads(cfp.read_text(encoding="utf-8", errors="ignore"))
-                cf_url = str(cfd.get("url", "") or "").replace("https://", "")
-        except Exception:
-            pass
+        raw_url = str(cf_meta.get("url") or cf_hub.get("url") or "").strip()
+        if raw_url.lower().rstrip("/") in ("https://api.trycloudflare.com", "http://api.trycloudflare.com", "api.trycloudflare.com"):
+            raw_url = ""
+        cf_url = raw_url.replace("https://", "").replace("http://", "")
         cf_txt = f"LIVE ({cf_url[:26]})" if cf_url else "LIVE (cloudflared ACTIVE)"
     elif shutil.which("cloudflared"):
         cf_txt = "STANDBY (cloudflared READY)"
 
-    # 4) OpenVPN + Tailscale + ZeroTier + Proton/Mullvad + NetworkManager VPNs
+    # 4) OpenVPN + Tailscale + ZeroTier + Proton/Mullvad + NetworkManager VPNs (12s cached nmcli)
     vpn_hits = []
     try:
         for np in sorted(Path("/sys/class/net").iterdir()):
@@ -407,20 +586,22 @@ def _collect_vpn_and_tunnels(anon_active: bool) -> dict:
         ovpn_on = True
         ovpn_txt = f"ACTIVE ({vpn_hits[0]})"
     else:
-        nm_v = cmd_out(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show", "--active"])
+        if (now - _SLOW_CACHE["nmvpn_ts"]) >= 12.0:
+            _SLOW_CACHE["nmvpn_ts"] = now
+            _SLOW_CACHE["nmvpn"] = cmd_out(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show", "--active"])
+        nm_v = str(_SLOW_CACHE["nmvpn"])
         for ln in nm_v.splitlines():
             if ":vpn" in ln or ":wireguard" in ln:
                 ovpn_on = True
                 ovpn_txt = f"ACTIVE (NM:{ln.split(':', 1)[0][:16]})"
                 break
 
-    # 5) SSH / SOCKS5 / AutoSSH / Chisel / Stunnel / Tor Tunnels
+    # 5) SSH / SOCKS5 / AutoSSH / Chisel / Stunnel / Tor Tunnels (ZERO pgrep forks!)
     t_parts = []
     if anon_active:
         t_parts.append("TOR :9050/:9040")
     for pname, tag in (("ssh", "SSH"), ("autossh", "AUTOSSH"), ("chisel", "CHISEL"), ("stunnel", "STUNNEL")):
-        pout = cmd_out(["pgrep", "-af", pname])
-        for ln in pout.splitlines():
+        for ln in tcmds.get(pname) or []:
             if pname == "ssh" and not any(f in ln for f in (" -D", " -L", " -R")):
                 continue
             mp = re.search(r"-[DLR]\s+(?:[0-9.]+:)?(\d{2,5})", ln)
@@ -501,18 +682,19 @@ def _collect_per_core_cpu() -> list[tuple[str, float]]:
 
 
 def _collect_gpu_vram_and_fps(mem_used_gb: float, mem_tot_gb: float) -> tuple[str, str]:
-    """Real GPU VRAM / DRAM telemetry + active game/compositor FPS reader."""
+    """Real GPU VRAM / DRAM telemetry + active game/compositor FPS reader (zero unnecessary subprocesses!)."""
     vram_txt = ""
-    # 1) NVIDIA GPU VRAM + Util + Temp
-    nv = cmd_out(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
-    if nv and "," in nv:
-        parts = [x.strip() for x in nv.splitlines()[0].split(",")]
-        if len(parts) >= 4:
-            try:
-                u, tot, util, temp = int(float(parts[0])), max(1, int(float(parts[1]))), int(float(parts[2])), int(float(parts[3]))
-                vram_txt = f"{u}/{tot} MB ({int(u*100/tot)}%) • {util}%G {temp}°C"
-            except Exception:
-                pass
+    # 1) NVIDIA GPU VRAM + Util + Temp (ONLY invoke nvidia-smi if an NVIDIA kernel device actually exists!)
+    if os.path.exists("/dev/nvidia0") and shutil.which("nvidia-smi"):
+        nv = cmd_out(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
+        if nv and "," in nv:
+            parts = [x.strip() for x in nv.splitlines()[0].split(",")]
+            if len(parts) >= 4:
+                try:
+                    u, tot, util, temp = int(float(parts[0])), max(1, int(float(parts[1]))), int(float(parts[2])), int(float(parts[3]))
+                    vram_txt = f"{u}/{tot} MB ({int(u*100/tot)}%) • {util}%G {temp}°C"
+                except Exception:
+                    pass
     # 2) AMD DRM sysfs VRAM
     if not vram_txt:
         try:
@@ -564,7 +746,10 @@ def _collect_gpu_vram_and_fps(mem_used_gb: float, mem_tot_gb: float) -> tuple[st
 
 
 def _collect_wlan_and_bt() -> tuple[str, str, str]:
-    """Real WLAN/Wi-Fi SSID, Signal%, Freq, Security, Wi-Fi IP + Real Bluetooth status."""
+    """Cached (12s) Real WLAN/Wi-Fi SSID, Signal%, Freq, Security, Wi-Fi IP + Real Bluetooth status."""
+    now = time.monotonic()
+    if _SLOW_CACHE["wlan_ts"] > 0 and (now - _SLOW_CACHE["wlan_ts"]) < 12.0:
+        return _SLOW_CACHE["wlan"]
     wlan_txt = "NO WI-FI ADAPTER (WIRED)"
     wlan_ip = ""
     # 1) NetworkManager nmcli active Wi-Fi
@@ -624,13 +809,16 @@ def _collect_wlan_and_bt() -> tuple[str, str, str]:
                 bt_txt = "POWERED OFF"
     except Exception:
         pass
-    return wlan_txt, wlan_ip, bt_txt
+    res = (wlan_txt, wlan_ip, bt_txt)
+    _SLOW_CACHE["wlan_ts"] = now
+    _SLOW_CACHE["wlan"] = res
+    return res
 
 
 def _collect_dir_tree() -> list[str]:
-    """Cached (9s) real live ASCII box-drawing directory tree of ~ and /opt/cyberdeck."""
+    """Cached (15s) real live ASCII box-drawing directory tree of ~ and /opt/cyberdeck."""
     now = time.monotonic()
-    if _TREE_CACHE["lines"] and (now - _TREE_CACHE["ts"]) < 9.0:
+    if _TREE_CACHE["lines"] and (now - _TREE_CACHE["ts"]) < 15.0:
         return list(_TREE_CACHE["lines"])
     home = Path.home()
     lines = [f"{home.name}@cyberdeck:~"]
@@ -682,7 +870,7 @@ def _collect_terminal_and_sys_logs(
     Displays ALL proxified/Tor/VPN/Tunnel IPs in full while STRICTLY masking ONLY real machine IP -> 'YOUR IP' & real ISP -> 'YOUR ISP'!
     """
     now = time.monotonic()
-    if _SYS_LOG_CACHE["lines"] and (now - _SYS_LOG_CACHE["ts"]) < 6.0:
+    if _SYS_LOG_CACHE["lines"] and (now - _SYS_LOG_CACHE["ts"]) < 10.0:
         sys_lines = list(_SYS_LOG_CACHE["lines"])
     else:
         sys_lines = []
@@ -698,16 +886,20 @@ def _collect_terminal_and_sys_logs(
                     sys_lines.append(f"$   {_mask_public_ips(cmd, allow_proxified=True, shield_active=shield_active)[:56]}")
         except Exception:
             pass
-        # 2) Recent OS journal events
-        jout = cmd_out(["journalctl", "-n", "3", "--no-pager", "-o", "short"])
+        # 2) Recent clean OS journal events (skip noisy repeated NetworkManager platform spam)
+        jout = cmd_out(["journalctl", "-n", "6", "--no-pager", "-o", "short"])
         if jout:
-            for ln in jout.splitlines()[-2:]:
+            clean_j = []
+            for ln in jout.splitlines():
                 parts = ln.split(" ", 4)
                 msg = parts[4] if len(parts) >= 5 else ln
                 low = msg.lower()
                 if any(sw in low for sw in _SENSITIVE_LOG_WORDS):
                     continue
-                sys_lines.append(f"SYS {_mask_public_ips(msg, allow_proxified=True, shield_active=shield_active)[:56]}")
+                if "networkmanager[" in low and "<warn>" in low and "platform" in low:
+                    continue
+                clean_j.append(f"SYS {_mask_public_ips(msg, allow_proxified=True, shield_active=shield_active)[:56]}")
+            sys_lines.extend(clean_j[-2:])
         _SYS_LOG_CACHE["ts"] = now
         _SYS_LOG_CACHE["lines"] = sys_lines
 
@@ -827,6 +1019,7 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
+    mem_total_kb = 1048576
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             mi = {}
@@ -834,6 +1027,7 @@ def collect_local_telemetry() -> dict:
                 k, v = line.split(":", 1)
                 mi[k.strip()] = int(v.strip().split()[0])
             tot = max(1, mi.get("MemTotal", 1))
+            mem_total_kb = tot
             avail = mi.get("MemAvailable", 0)
             used = max(0, tot - avail)
             mem_tot_gb = tot / (1024 * 1024)
@@ -869,19 +1063,25 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
-    # Network interface, Private IP, Gateway, DNS & Live RX/TX throughput
-    priv_ip = "127.0.0.1"
-    iface = "OFFLINE"
-    gw_ip = "N/A"
-    route = cmd_out(["ip", "-o", "-4", "route", "get", "1.1.1.1"])
-    if route:
-        parts = route.split()
-        if "dev" in parts:
-            iface = parts[parts.index("dev") + 1]
-        if "src" in parts:
-            priv_ip = parts[parts.index("src") + 1]
-        if "via" in parts:
-            gw_ip = parts[parts.index("via") + 1]
+    # Network interface, Private IP, Gateway, DNS & Live RX/TX throughput (route cached 6s)
+    now_m = time.monotonic()
+    if _SLOW_CACHE["route_ts"] > 0 and (now_m - _SLOW_CACHE["route_ts"]) < 6.0:
+        iface, priv_ip, gw_ip = _SLOW_CACHE["route"]
+    else:
+        priv_ip = "127.0.0.1"
+        iface = "OFFLINE"
+        gw_ip = "N/A"
+        route = cmd_out(["ip", "-o", "-4", "route", "get", "1.1.1.1"])
+        if route:
+            parts = route.split()
+            if "dev" in parts:
+                iface = parts[parts.index("dev") + 1]
+            if "src" in parts:
+                priv_ip = parts[parts.index("src") + 1]
+            if "via" in parts:
+                gw_ip = parts[parts.index("via") + 1]
+        _SLOW_CACHE["route_ts"] = now_m
+        _SLOW_CACHE["route"] = (iface, priv_ip, gw_ip)
 
     dns_srv = "AUTO"
     try:
@@ -926,41 +1126,42 @@ def collect_local_telemetry() -> dict:
     _RAM_HIST.append(float(mem_pct))
     _NET_HIST.append(float(net_total_kbs))
 
-    links = cmd_out(["ip", "-o", "link", "show"])
-    vpn = "STANDBY"
-    for line in links.splitlines():
-        if ": " in line:
-            dev = line.split(": ", 2)[1].split("@")[0]
-            if dev.startswith(("wg", "tun", "tap", "tailscale")):
-                vpn = f"ACTIVE ({dev})"
-                break
+    # Zero-fork listening TCP ports (/proc/net/tcp + tcp6) & 20s-cached UFW probe
+    port_cnt, ports_set = _scan_listening_ports_fast()
+    if _SLOW_CACHE["ufw_ts"] > 0 and (now_m - _SLOW_CACHE["ufw_ts"]) < 20.0:
+        ufw_status = str(_SLOW_CACHE["ufw"])
+    else:
+        ufw_status = "SHIELD ON" if "active" in cmd_out(["ufw", "status"]).lower() else "IPTABLES OK"
+        _SLOW_CACHE["ufw_ts"] = now_m
+        _SLOW_CACHE["ufw"] = ufw_status
 
-    ufw_status = "SHIELD ON" if "active" in cmd_out(["ufw", "status"]).lower() else "IPTABLES OK"
-    ports = cmd_out(["ss", "-lntH"])
-    port_cnt = len([p for p in ports.splitlines() if p.strip()]) if ports else 0
-
-    # Real Audio Output Sink + Volume
-    audio_txt = "INIT AUDIO..."
-    pinfo = cmd_out(["pactl", "get-default-sink"])
-    vol = cmd_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
-    if pinfo and "auto_null" not in pinfo:
-        short_sink = pinfo.split(".")[-1][:14]
-        pct_str = ""
-        if vol:
+    # Real Audio Output Sink + Volume (10s cached to avoid spawning pactl/wpctl every tick)
+    if _SLOW_CACHE["audio_ts"] > 0 and (now_m - _SLOW_CACHE["audio_ts"]) < 10.0:
+        audio_txt = str(_SLOW_CACHE["audio"])
+    else:
+        audio_txt = "INIT AUDIO..."
+        pinfo = cmd_out(["pactl", "get-default-sink"])
+        vol = cmd_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        if pinfo and "auto_null" not in pinfo:
+            short_sink = pinfo.split(".")[-1][:14]
+            pct_str = ""
+            if vol:
+                try:
+                    pct = int(round(float(vol.split()[1]) * 100))
+                    pct_str = " MUTED" if "[MUTED]" in vol else f" {pct}%"
+                except Exception:
+                    pass
+            audio_txt = f"PW:{short_sink}{pct_str}"
+        elif vol:
             try:
                 pct = int(round(float(vol.split()[1]) * 100))
-                pct_str = " MUTED" if "[MUTED]" in vol else f" {pct}%"
+                audio_txt = f"PIPEWIRE {'MUTED' if '[MUTED]' in vol else f'{pct}% ON'}"
             except Exception:
-                pass
-        audio_txt = f"PW:{short_sink}{pct_str}"
-    elif vol:
-        try:
-            pct = int(round(float(vol.split()[1]) * 100))
-            audio_txt = f"PIPEWIRE {'MUTED' if '[MUTED]' in vol else f'{pct}% ON'}"
-        except Exception:
-            audio_txt = "PIPEWIRE ON"
-    elif "card " in cmd_out(["aplay", "-l"]):
-        audio_txt = "ALSA HW (CLICK 🔊)"
+                audio_txt = "PIPEWIRE ON"
+        elif "card " in cmd_out(["aplay", "-l"]):
+            audio_txt = "ALSA HW (CLICK 🔊)"
+        _SLOW_CACHE["audio_ts"] = now_m
+        _SLOW_CACHE["audio"] = audio_txt
 
     # Power / Battery
     pwr_txt = "AC POWER"
@@ -973,26 +1174,12 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
-    # Top 6 live processes with PID + USER (genuine HTOP/BTOP table format, sorted by CPU%)
-    top_procs_rows = []
-    ps_out = cmd_out(["ps", "-eo", "pid,user:7,%cpu,%mem,comm", "--sort=-%cpu"])
-    for ln in ps_out.splitlines()[1:7]:
-        cols = ln.split(None, 4)
-        if len(cols) >= 5:
-            top_procs_rows.append((cols[0], cols[1][:7], cols[2], cols[3], cols[4][:14]))
+    # Pure-Python ZERO-FORK /proc scanner: Top 6 processes + tasks/threads + active tunnels (~2ms, ZERO ps/pgrep!)
+    top_procs_rows, tasks_txt, tunnel_cmds = _scan_proc_fast(mem_total_kb, cores)
     top_proc_txt = "\n".join(f"{p:>5} {u:<7} {c:>5}% {m:>4}% {cm}" for p, u, c, m, cm in top_procs_rows) if top_procs_rows else "idle"
 
-    # Real Per-Core CPU Deltas + Task/Thread counts (htop/btop live engine)
+    # Real Per-Core CPU Deltas (pure /proc/stat)
     core_loads = _collect_per_core_cpu()
-    tasks_txt = "0 tasks"
-    try:
-        p_all = cmd_out(["ps", "-e", "--no-headers"])
-        p_thr = cmd_out(["ps", "-eL", "--no-headers"])
-        n_tasks = len(p_all.splitlines()) if p_all else 0
-        n_thr = len(p_thr.splitlines()) if p_thr else n_tasks
-        tasks_txt = f"{n_tasks} tasks • {n_thr} thr"
-    except Exception:
-        pass
 
     # Real GPU VRAM/DRAM, active game FPS, WLAN/Wi-Fi & Bluetooth status
     gpu_vram_txt, game_fps_txt = _collect_gpu_vram_and_fps(mem_used_gb, mem_tot_gb)
@@ -1063,8 +1250,8 @@ def collect_local_telemetry() -> dict:
     except Exception:
         pass
 
-    # Real-Time VPN, WireGuard, CloudWARP, Cloudflare Tunnel & SSH/SOCKS probe
-    vpn_info = _collect_vpn_and_tunnels(anon_active)
+    # Real-Time VPN, WireGuard, CloudWARP, Cloudflare Tunnel & SSH/SOCKS probe (uses zero-fork tunnel_cmds!)
+    vpn_info = _collect_vpn_and_tunnels(anon_active, tunnel_cmds)
     vpn = vpn_info["summary"]
 
     # Build real-time live proxified connection header lines for TERMINAL LOGS (LIVE)
@@ -1117,8 +1304,8 @@ def collect_local_telemetry() -> dict:
         "net_hist": list(_NET_HIST),
         "vpn_info": vpn_info,
         "mesh": mesh_status,
-        "world_up": "ONLINE :8765" if ":8765 " in ports else "STANDBY",
-        "ollama_up": "LOCAL :11434" if ":11434 " in ports else "READY",
+        "world_up": "ONLINE :8765" if 8765 in ports_set else "STANDBY",
+        "ollama_up": "LOCAL :11434" if 11434 in ports_set else "READY",
         "anon_active": anon_active,
         "anon_mode": anon_mode,
         "anon_is_tor": anon_is_tor,
@@ -2168,6 +2355,7 @@ def run_gui() -> int:
             self._last_screen_geom = None
             self._last_kwin_content = None
             self._anim_frame = 0
+            self._clock_ticks = 0
             self._fps_ticks = 0
             self._fps_last_t = time.monotonic()
             self._live_fps = 60.0
@@ -2195,8 +2383,12 @@ def run_gui() -> int:
                 "tree_lines": ["~/ (loading...)"], "term_sys_logs": ["[READY] Identity, VPN & Terminal telemetry live (YOUR IP masked)"],
             }
             self.market_data = dict(_MARKET_CACHE)
+            self._local_busy = False
             self._crypto_busy = False
             self._market_busy = False
+            self._last_html_r = ""
+            self._last_html_l1 = ""
+            self._last_html_l2 = ""
             self.wsig = WorkerSignals()
             self.wsig.local_ready.connect(self._on_local_ready)
             self.wsig.market_ready.connect(self._on_market_ready)
@@ -2230,7 +2422,7 @@ def run_gui() -> int:
             top_bar.setContentsMargins(0, 0, 0, 1)
             top_bar.setSpacing(3)
 
-            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.4")
+            self.grip_lbl = QLabel("⋮⋮ CYBERCONKY v3.5")
             self.grip_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             self.grip_lbl.setToolTip("Drag header to move • Drag left/bottom edges or corners to resize & auto-add left columns!")
             self.grip_lbl.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
@@ -2419,7 +2611,7 @@ def run_gui() -> int:
 
             self.t_local = QTimer(self)
             self.t_local.timeout.connect(self._refresh_local_async)
-            self.t_local.start(3000)
+            self.t_local.start(2500)
 
             self.t_crypto = QTimer(self)
             self.t_crypto.timeout.connect(self._refresh_crypto_async)
@@ -2951,12 +3143,14 @@ def run_gui() -> int:
             btn_bd = "none" if hide_bd else f"1px solid {c1}"
             bar_bd = "none" if hide_bd else f"1px solid {c1}"
 
+            qc2 = QColor(c2) if QColor(c2).isValid() else QColor("#6aff9c")
+            qc1_s = QColor(c1) if QColor(c1).isValid() else QColor("#38ecff")
             self.setStyleSheet(f"""
                 QFrame#hudPanel {{ background: transparent; border: none; }}
                 QFrame#colPane {{
                     background: transparent;
                     border: none;
-                    border-right: {"none" if hide_bd else f"1px solid rgba({QColor(c1).red()},{QColor(c1).green()},{QColor(c1).blue()},95)"};
+                    border-right: {"none" if hide_bd else f"1px solid rgba({qc1_s.red()},{qc1_s.green()},{qc1_s.blue()},95)"};
                 }}
                 QLabel {{ color: {font_col}; font-family: '{ff}', 'JetBrains Mono', monospace; font-size: {fs}px; background: transparent; }}
                 QPushButton {{
@@ -2966,11 +3160,17 @@ def run_gui() -> int:
                 }}
                 QPushButton:hover {{ color: #ffffff; border: 1px solid {c2}; background: rgba(12, 34, 56, 225); }}
                 QProgressBar {{
-                    background: rgba(6, 18, 32, 130); border: {bar_bd};
-                    border-radius: 3px; text-align: center; color: {font_col};
-                    font-family: '{ff}', 'JetBrains Mono', monospace; height: 12px; font-size: 8px; font-weight: 700;
+                    background: rgba(4, 12, 24, 200); border: {bar_bd};
+                    border-radius: 3px; text-align: center; color: #ffffff;
+                    font-family: '{ff}', 'JetBrains Mono', monospace; height: 14px; font-size: 9px; font-weight: 800;
                 }}
-                QProgressBar::chunk {{ background: {c2}; }}
+                QProgressBar::chunk {{
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                        stop:0 rgba({qc1_s.red()},{qc1_s.green()},{qc1_s.blue()},110),
+                        stop:1 rgba({qc2.red()},{qc2.green()},{qc2.blue()},135));
+                    border-right: 2px solid {c2};
+                    border-radius: 2px;
+                }}
                 QScrollBar:vertical {{ width: 5px; background: transparent; }}
                 QScrollBar::handle:vertical {{ background: {c1}; border-radius: 2px; min-height: 20px; }}
                 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
@@ -2989,7 +3189,7 @@ def run_gui() -> int:
             self.cfg["collapsed"] = state
             self.body_widget.setVisible(not state)
             self.resize_footer_w.setVisible(not state)
-            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.4{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
+            self.grip_lbl.setText("HUD" if state else f"⋮⋮ CYBERCONKY v3.5{f' [{self._active_cols}C]' if self._active_cols > 1 else ''}")
             self.toggle_btn.setText("◀" if state else "▶")
             if persist:
                 save_cfg(self.cfg)
@@ -3049,16 +3249,20 @@ def run_gui() -> int:
             def _run():
                 if Path("/usr/local/bin/cyberdeck-audio-init").exists():
                     subprocess.run(["/usr/local/bin/cyberdeck-audio-init", "--chime"], timeout=12, check=False)
+                _SLOW_CACHE["audio_ts"] = 0.0
                 self.wsig.local_ready.emit(collect_local_telemetry())
             threading.Thread(target=_run, daemon=True).start()
 
         def _refresh_local_async(self):
-            if self.cfg.get("collapsed"):
+            if self.cfg.get("collapsed") or self._local_busy:
                 return
-            threading.Thread(
-                target=lambda: self.wsig.local_ready.emit(collect_local_telemetry()),
-                daemon=True,
-            ).start()
+            self._local_busy = True
+            def _run():
+                try:
+                    self.wsig.local_ready.emit(collect_local_telemetry())
+                finally:
+                    self._local_busy = False
+            threading.Thread(target=_run, daemon=True).start()
 
         def _refresh_crypto_async(self):
             if self._crypto_busy:
@@ -3096,7 +3300,7 @@ def run_gui() -> int:
 
         def _tick_clock(self):
             self.watch_clock.step_tick()
-            self._anim_frame = (self._anim_frame + 1) % 12
+            self._clock_ticks = (self._clock_ticks + 1) % 1000000
             # Measure real live display refresh & compositor frame pacing FPS
             now_t = time.monotonic()
             dt = max(0.05, now_t - self._fps_last_t)
@@ -3106,7 +3310,9 @@ def run_gui() -> int:
             # Real compositor jitter-compensated FPS (drops smoothly if system timer drifts under heavy CPU load!)
             drift_ratio = min(1.0, 1.0 / max(1.0, dt))
             self._live_fps = round(hz * drift_ratio, 1)
-            if not self.cfg.get("collapsed", False) and self.isVisible():
+            # Throttle full Qt RichText re-layout to every 2s (clock dial still animates smoothly at 1Hz!)
+            if not self.cfg.get("collapsed", False) and self.isVisible() and (self._clock_ticks % 2 == 0):
+                self._anim_frame = (self._anim_frame + 1) % 12
                 self._render_info()
 
         def _render_info(self, in_resize: bool = False):
@@ -3401,29 +3607,27 @@ def run_gui() -> int:
             # [08] LIVE DIRECTORY TREE (~ & /opt/cyberdeck)
             tree_html = plain_lines(t.get("tree_lines") or ["~/ (scanning...)"], col=c2)
 
-            # Build ALL 8 distinctly separated category cards with category-family accent stripes!
+            # Build ALL 8 distinctly separated category cards in exact requested [01]-[08] order!
+            # [01] CYBER // ANONYMOUS SHIELD + [02] TERMINAL LOGS (LIVE) ALWAYS stay stacked together on Right Anchor!
             cards = [
-                (11, "01", "CYBER // ANONYMOUS SHIELD", f"[{sweep}]", anon_rows, c2),
-                (9,  "02", "VPN • WIREGUARD • CLOUDWARP", f"[{vi.get('summary', 'STANDBY')}]", vpn_rows, "#c58aff"),
-                (12, "03", "BTOP // HTOP LIVE MONITOR", f"{chevrons} LIVE", btop_html, c1),
-                (12, "04", "TERMINAL LOGS (LIVE)", "PROXIES · YOUR IP SAFE", tlog_html, "#2ef2a4"),
-                (10, "05", "HARDWARE, GPU VRAM & FPS", f"{self._live_fps:.0f}FPS", hw_rows, c2),
-                (8,  "06", "NETWORK, WLAN, BT & AI", f"{eq_live}", net_rows, c1),
-                (8,  "07", "REAL-TIME CRYPTO & FOREX", f"{pulse_active} {c_src}", mkt_rows, "#f5c542"),
-                (7,  "08", "LIVE DIRECTORY TREE (~)", "TREE", tree_html, c2),
+                (11, "01", "CYBER // ANONYMOUS SHIELD",   f"[{sweep}]",                         anon_rows, c2),
+                (12, "02", "TERMINAL LOGS (LIVE)",        "PROXIES · YOUR IP SAFE",             tlog_html, "#2ef2a4"),
+                (9,  "03", "VPN • WIREGUARD • CLOUDWARP", f"[{vi.get('summary', 'STANDBY')}]",  vpn_rows,  "#c58aff"),
+                (8,  "04", "NETWORK, WLAN, BT & AI",      f"{eq_live}",                         net_rows,  c1),
+                (10, "05", "HARDWARE, GPU VRAM & FPS",    f"{self._live_fps:.0f}FPS",           hw_rows,   c2),
+                (8,  "06", "REAL-TIME CRYPTO & FOREX",    f"{pulse_active} {c_src}",            mkt_rows,  "#f5c542"),
+                (12, "07", "BTOP // HTOP LIVE MONITOR",   f"{chevrons} LIVE",                   btop_html, c1),
+                (7,  "08", "LIVE DIRECTORY TREE (~)",     "TREE",                               tree_html, c2),
             ]
 
             cur_w = self.width() if self.width() >= 300 else self._unit_col_width()
             cols = self._compute_active_columns(cur_w)
             self._active_cols = cols
 
-            # Dynamic height-balanced distribution: Right Anchor gets Clock+Bars + top card(s);
-            # overflow categories automatically spill into LEFT COLUMN PANE(S) as you resize!
-            clk_wt = 7 if self.cfg.get("clock_mode") in ("digital-matrix", "minimal-stealth") else 10
+            # Dynamic column distribution:
+            # ALWAYS lock [01] CYBER // ANONYMOUS SHIELD + [02] TERMINAL LOGS (LIVE) stacked directly together
+            # on the Right Anchor Column across 1C, 2C, and 3C modes, while [03]-[08] flow smoothly into Left Column(s)!
             avail_h = max(240, self.height() - 48)
-            line_px = max(12.0, float(fs) + 4.5)
-            max_lines = max(14, int(avail_h / line_px))
-
             right_cards = []
             left1_cards = []
             left2_cards = []
@@ -3431,34 +3635,19 @@ def run_gui() -> int:
             if cols == 1:
                 right_cards = cards
             elif cols == 2:
-                # Right column starts with Clock+Bars (clk_wt) + [01] Anonymous & Logs;
-                # if tall enough, also holds [02] Hardware, while remaining categories automatically flow to LEFT column!
-                total_wt = clk_wt + sum(c[0] for c in cards)
-                half_wt = max(clk_wt + cards[0][0], int(total_wt * 0.50))
-                r_wt = clk_wt
-                for idx, c in enumerate(cards):
-                    if idx == 0 or (r_wt + c[0] <= min(half_wt, max_lines) and len(cards) - idx > 2):
-                        right_cards.append(c)
-                        r_wt += c[0]
-                    else:
-                        left1_cards.append(c)
-                if not left1_cards and len(right_cards) > 1:
-                    left1_cards.append(right_cards.pop())
+                if avail_h >= 700:
+                    # Tall desktop view (e.g. 1080p): [01]+[02]+[03] Security/Logs/VPN stack on Right, [04]-[08] on Left!
+                    right_cards = [cards[0], cards[1], cards[2]]
+                    left1_cards = cards[3:]
+                else:
+                    # Compact resized height: [01]+[02] locked together on Right, [03]-[08] on Left!
+                    right_cards = [cards[0], cards[1]]
+                    left1_cards = cards[2:]
             else:
-                # 3 Columns: [Far-Left Col 2] | [Mid-Left Col 1] | [Right Anchor Col 0]
-                right_cards = [cards[0]]
-                rem = cards[1:]
-                # Split remaining cards cleanly by weight between Mid-Left and Far-Left columns
-                rem_total = sum(c[0] for c in rem)
-                mid_wt = 0
-                for idx, c in enumerate(rem):
-                    if idx == 0 or (mid_wt + c[0] <= max(rem_total * 0.55, 14) and idx < len(rem) - 1):
-                        left1_cards.append(c)
-                        mid_wt += c[0]
-                    else:
-                        left2_cards.append(c)
-                if not left2_cards and len(left1_cards) > 1:
-                    left2_cards.append(left1_cards.pop())
+                # 3 Columns: [Far-Left Col 2: 06-08] | [Mid-Left Col 1: 03-05] | [Right Anchor Col 0: 01+02]
+                right_cards = [cards[0], cards[1]]
+                left1_cards = [cards[2], cards[3], cards[4]]
+                left2_cards = [cards[5], cards[6], cards[7]]
 
             def _render_col_html(col_cards: list) -> str:
                 if not col_cards:
@@ -3471,16 +3660,25 @@ def run_gui() -> int:
                 chunks.append("</div>")
                 return "".join(chunks)
 
-            self.info_lbl.setText(_render_col_html(right_cards))
+            html_r = _render_col_html(right_cards)
+            if html_r != self._last_html_r:
+                self._last_html_r = html_r
+                self.info_lbl.setText(html_r)
             if cols >= 2:
-                self.left1_lbl.setText(_render_col_html(left1_cards))
+                html_l1 = _render_col_html(left1_cards)
+                if html_l1 != self._last_html_l1:
+                    self._last_html_l1 = html_l1
+                    self.left1_lbl.setText(html_l1)
                 if not self.left1_wrap.isVisible():
                     self.left1_wrap.show()
             else:
                 if self.left1_wrap.isVisible():
                     self.left1_wrap.hide()
             if cols >= 3:
-                self.left2_lbl.setText(_render_col_html(left2_cards))
+                html_l2 = _render_col_html(left2_cards)
+                if html_l2 != self._last_html_l2:
+                    self._last_html_l2 = html_l2
+                    self.left2_lbl.setText(html_l2)
                 if not self.left2_wrap.isVisible():
                     self.left2_wrap.show()
             else:
@@ -3489,7 +3687,7 @@ def run_gui() -> int:
 
             # Update header column indicator badge & resize footer hint
             if not self.cfg.get("collapsed", False):
-                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.4{f' [{cols}C]' if cols > 1 else ''}")
+                self.grip_lbl.setText(f"⋮⋮ CYBERCONKY v3.5{f' [{cols}C]' if cols > 1 else ''}")
                 self.cols_btn.setText(f"{cols}C")
                 self.resize_hint.setText(
                     f"{cols}-COL HUD · {self.width()}×{self.height()} · DRAG EDGES TO RESIZE"
