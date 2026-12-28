@@ -54,7 +54,27 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
+
+
+def _detect_vm_env() -> bool:
+    for p in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/sys_vendor"):
+        try:
+            txt = Path(p).read_text(encoding="utf-8", errors="ignore").lower()
+            if any(k in txt for k in ("virtualbox", "innotek", "oracle", "vmware", "qemu", "kvm", "bochs")):
+                return True
+        except Exception:
+            pass
+    try:
+        for ue in Path("/sys/class/drm").glob("card*/device/uevent"):
+            if any(k in ue.read_text(encoding="utf-8", errors="ignore").lower() for k in ("vmwgfx", "virtio", "bochs", "qxl")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+_IS_VM_ENV = _detect_vm_env()
 CONFIG_PATH = Path.home() / ".config" / "cyberconky" / "config.json"
 THEME_STATE_PATH = Path.home() / ".config" / "cyberdeck-theme.conf"
 ANON_STATE_PATH = Path("/run/cyber-anonymous/state.json")
@@ -2611,11 +2631,11 @@ def run_gui() -> int:
 
             self.t_local = QTimer(self)
             self.t_local.timeout.connect(self._refresh_local_async)
-            self.t_local.start(2500)
+            self.t_local.start(4000 if _IS_VM_ENV else 2500)
 
             self.t_crypto = QTimer(self)
             self.t_crypto.timeout.connect(self._refresh_crypto_async)
-            self.t_crypto.start(15000)
+            self.t_crypto.start(20000 if _IS_VM_ENV else 15000)
 
             self.t_net = QTimer(self)
             self.t_net.timeout.connect(self._refresh_markets_async)
@@ -2623,11 +2643,11 @@ def run_gui() -> int:
 
             self.t_anchor = QTimer(self)
             self.t_anchor.timeout.connect(self._check_screen_anchor)
-            self.t_anchor.start(2500)
+            self.t_anchor.start(8000 if _IS_VM_ENV else 4000)
 
             self.t_theme = QTimer(self)
             self.t_theme.timeout.connect(self._sync_from_system_theme)
-            self.t_theme.start(2200)
+            self.t_theme.start(4000 if _IS_VM_ENV else 2500)
 
             if self.cfg.get("collapsed"):
                 self._set_collapsed(True, persist=False)
@@ -3292,6 +3312,7 @@ def run_gui() -> int:
 
         def _on_local_ready(self, data: dict):
             self.local_data = data
+            self._anim_frame = (self._anim_frame + 1) % 12
             self._render_info()
 
         def _on_market_ready(self, data: dict):
@@ -3310,8 +3331,8 @@ def run_gui() -> int:
             # Real compositor jitter-compensated FPS (drops smoothly if system timer drifts under heavy CPU load!)
             drift_ratio = min(1.0, 1.0 / max(1.0, dt))
             self._live_fps = round(hz * drift_ratio, 1)
-            # Throttle full Qt RichText re-layout to every 2s (clock dial still animates smoothly at 1Hz!)
-            if not self.cfg.get("collapsed", False) and self.isVisible() and (self._clock_ticks % 2 == 0):
+            # Zero-bloat VM-Turbo: watch dial ticks smoothly at 1Hz while full RichText tables repaint strictly on fresh telemetry!
+            if not _IS_VM_ENV and not self.cfg.get("collapsed", False) and self.isVisible() and (self._clock_ticks % 4 == 0):
                 self._anim_frame = (self._anim_frame + 1) % 12
                 self._render_info()
 
@@ -3701,6 +3722,10 @@ def run_gui() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
     app.setDesktopFileName("cyberconky")
+    for _ic in ("/usr/share/pixmaps/cyberdeckos-logo.png", "/usr/share/pixmaps/cyberdeckos-logo.svg"):
+        if os.path.isfile(_ic):
+            app.setWindowIcon(QIcon(_ic))
+            break
     if "--radio-only" in sys.argv:
         cfg = load_cfg()
         c1, c2 = ACCENTS.get(cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
@@ -3716,6 +3741,8 @@ def run_gui() -> int:
         pass
     force_show = ("--show" in sys.argv) or ("--autostart" not in sys.argv)
     dock = CyberConkyDock(force_show=force_show)
+    if not app.windowIcon().isNull():
+        dock.setWindowIcon(app.windowIcon())
     dock.showNormal()
     dock.raise_()
     if force_show:
