@@ -54,7 +54,7 @@ if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM"):
             if Path(f"/tmp/.X11-unix/X{sock_num}").exists():
                 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.5.2"
 
 
 def _detect_vm_env() -> bool:
@@ -1618,7 +1618,7 @@ def fetch_network_and_markets() -> dict:
 
 def run_gui() -> int:
     from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
-    from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+    from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -3722,10 +3722,13 @@ def run_gui() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("cyberconky")
     app.setDesktopFileName("cyberconky")
-    for _ic in ("/usr/share/pixmaps/cyberdeckos-logo.png", "/usr/share/pixmaps/cyberdeckos-logo.svg"):
-        if os.path.isfile(_ic):
-            app.setWindowIcon(QIcon(_ic))
-            break
+    try:
+        for _ic in ("/usr/share/pixmaps/cyberdeckos-logo.png", "/usr/share/pixmaps/cyberdeckos-logo.svg"):
+            if os.path.isfile(_ic):
+                app.setWindowIcon(QIcon(_ic))
+                break
+    except Exception:
+        pass
     if "--radio-only" in sys.argv:
         cfg = load_cfg()
         c1, c2 = ACCENTS.get(cfg.get("accent", "cryo-cyan"), ACCENTS["cryo-cyan"])
